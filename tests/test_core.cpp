@@ -1285,6 +1285,15 @@ void TestRaiseWindowGroup() {
     EXPECT(!dbl::win::IsWindowAboveTaskbar(b0));
     EXPECT(!dbl::win::IsWindowAboveTaskbar(b1));
 
+    // Place boxes directly underneath `app` (simulating newly opened Explorer folder window)
+    dbl::win::PlaceWindowGroupBelow(group, app);
+    EXPECT(!dbl::win::AreWindowsSplitByOtherWindow(group));
+    EXPECT(!dbl::win::IsWindowTopMost(b0));
+    EXPECT(!dbl::win::IsWindowTopMost(b1));
+    EXPECT(dbl::win::AreWindowsBelowAnchor(group, app));
+    EXPECT(rankOf(app) < rankOf(b0));
+    EXPECT(rankOf(b0) < rankOf(b1));
+
     DestroyWindow(b1);
     DestroyWindow(b0);
     DestroyWindow(app);

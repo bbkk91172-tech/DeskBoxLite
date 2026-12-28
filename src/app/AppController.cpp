@@ -285,6 +285,7 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
         SaveAllConfigs();
     };
     cb.onActivated = [this](ui::BoxWindow* win) {
+        ClearExplorerPin();
         if (HWND host = hotkeyTray_.GetHostHwnd()) {
             KillTimer(host, kTimerBlurCheck);
         }
@@ -322,6 +323,10 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
     };
     cb.onRequestOpenSettings = [this](ui::BoxWindow*) {
         PostMessageW(hotkeyTray_.GetHostHwnd(), WM_APP_BOX_REQUEST, kReqOpenSettings, 0);
+    };
+    cb.onFolderLaunchedInExplorer = [this](ui::BoxWindow*) {
+        pinnedBelowExplorerHwnd_ = nullptr;
+        pendingExplorerLaunchUntilMs_ = GetTickCount64() + 1800;
     };
     cb.onGetSnapTargets = [this](ui::BoxWindow* self) {
         std::vector<dbl::win::SnapTarget> targets;
@@ -656,7 +661,28 @@ std::vector<HWND> AppController::CollectBoxHwnds() const {
     return hwnds;
 }
 
+bool AppController::IsExplorerFolderWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
+    return _wcsicmp(cls, L"CabinetWClass") == 0 || _wcsicmp(cls, L"ExploreWClass") == 0;
+}
+
+void AppController::ClearExplorerPin() {
+    pendingExplorerLaunchUntilMs_ = 0;
+    pinnedBelowExplorerHwnd_ = nullptr;
+}
+
+void AppController::PlaceBoxesDirectlyBelow(HWND anchorHwnd) {
+    std::vector<HWND> hwnds = CollectBoxHwnds();
+    if (hwnds.empty() || !anchorHwnd || !IsWindow(anchorHwnd)) return;
+    raisingBoxes_ = true;
+    dbl::win::PlaceWindowGroupBelow(hwnds, anchorHwnd);
+    raisingBoxes_ = false;
+}
+
 void AppController::RaiseBoxesToForeground() {
+    ClearExplorerPin();
     if (HWND host = hotkeyTray_.GetHostHwnd()) {
         KillTimer(host, kTimerBlurCheck);
     }
@@ -741,6 +767,7 @@ void AppController::ShowBoxesAnimated(bool raiseTopmost) {
 }
 
 void AppController::HideBoxesAnimated() {
+    ClearExplorerPin();
     auto list = BuildAnimatedWindowList();
     if (list.empty()) {
         boxesVisible_ = false;
@@ -838,6 +865,33 @@ void AppController::PerformBlurCheck() {
     const bool fgIsSettings = settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
     if (IsOurWindow(fg) && !fgIsSettings) return;
 
+    const uint64_t now = GetTickCount64();
+    if (pendingExplorerLaunchUntilMs_ != 0) {
+        if (now < pendingExplorerLaunchUntilMs_) {
+            if (IsExplorerFolderWindow(fg)) {
+                pendingExplorerLaunchUntilMs_ = 0;
+                pinnedBelowExplorerHwnd_ = fg;
+                if (boxesVisible_) {
+                    PlaceBoxesDirectlyBelow(fg);
+                }
+                return;
+            }
+            if (fg == nullptr) {
+                return;
+            }
+        }
+        pendingExplorerLaunchUntilMs_ = 0;
+    }
+
+    if (pinnedBelowExplorerHwnd_ != nullptr) {
+        if (boxesVisible_ && IsWindow(pinnedBelowExplorerHwnd_) && IsExplorerFolderWindow(fg)) {
+            pinnedBelowExplorerHwnd_ = fg;
+            PlaceBoxesDirectlyBelow(fg);
+            return;
+        }
+        pinnedBelowExplorerHwnd_ = nullptr;
+    }
+
     if (settings_.layerMode == LayerMode::DynamicDesktop) {
         if (boxesVisible_ && boxesRaised_) {
             boxesRaised_ = false;
@@ -875,6 +929,43 @@ void AppController::HandleTimer(UINT_PTR timerId) {
 
     if (timerId == kTimerDesktopSync) {
         if (boxesVisible_ && !animDriver_.IsAnimating()) {
+            const uint64_t now = GetTickCount64();
+            if (pendingExplorerLaunchUntilMs_ != 0) {
+                if (now < pendingExplorerLaunchUntilMs_) {
+                    HWND fg = GetForegroundWindow();
+                    if (IsExplorerFolderWindow(fg)) {
+                        pendingExplorerLaunchUntilMs_ = 0;
+                        pinnedBelowExplorerHwnd_ = fg;
+                        PlaceBoxesDirectlyBelow(fg);
+                        return;
+                    }
+                    if (IsOurWindow(fg) || fg == nullptr) {
+                        return;
+                    }
+                }
+                pendingExplorerLaunchUntilMs_ = 0;
+            }
+
+            if (pinnedBelowExplorerHwnd_ != nullptr) {
+                HWND fg = GetForegroundWindow();
+                if (IsWindow(pinnedBelowExplorerHwnd_) && IsExplorerFolderWindow(fg)) {
+                    pinnedBelowExplorerHwnd_ = fg;
+                    std::vector<HWND> hwnds = CollectBoxHwnds();
+                    if (!hwnds.empty() &&
+                        (dbl::win::AreWindowsSplitByOtherWindow(hwnds) ||
+                         !dbl::win::AreWindowsBelowAnchor(hwnds, fg))) {
+                        PlaceBoxesDirectlyBelow(fg);
+                    }
+                    return;
+                }
+                if (IsOurWindow(fg) && !(settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd())) {
+                    return;
+                }
+                pinnedBelowExplorerHwnd_ = nullptr;
+                ScheduleBlurCheck();
+                return;
+            }
+
             if (settings_.layerMode == LayerMode::DynamicDesktop) {
                 if (!boxesRaised_) {
                     std::vector<HWND> resting;

@@ -49,6 +49,13 @@ void RaiseWindowGroup(const std::vector<HWND>& hwnds,
                       bool topmost,
                       bool activatePrimary);
 
+// Clears GWLP_HWNDPARENT and WS_EX_TOPMOST on every window in hwnds and chains them as a single
+// contiguous non-topmost group directly underneath anchorHwnd (e.g. a newly opened Explorer window).
+void PlaceWindowGroupBelow(const std::vector<HWND>& hwnds, HWND anchorHwnd);
+
+// Returns true when every valid visible window in hwnds sits strictly below anchorHwnd in Z-order.
+bool AreWindowsBelowAnchor(const std::vector<HWND>& hwnds, HWND anchorHwnd);
+
 // Synchronizes Z-order of resting DynamicDesktop windows when Win+D toggles the desktop host topmost state.
 void SyncShowDesktopZOrder(const std::vector<HWND>& restingWindows);
 

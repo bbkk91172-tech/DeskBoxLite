@@ -62,6 +62,7 @@ struct BoxWindowCallbacks {
     std::function<void(BoxWindow* win)> onRequestMapFolder;
     std::function<void(BoxWindow* win)> onRequestDeleteBox;
     std::function<void(BoxWindow* win)> onRequestOpenSettings;
+    std::function<void(BoxWindow* win)> onFolderLaunchedInExplorer;
     std::function<std::vector<dbl::win::SnapTarget>(BoxWindow* self)> onGetSnapTargets;
 };
 

@@ -2623,6 +2623,9 @@ void BoxWindow::ActivateEntry(int index) {
     const FileEntry& entry = entries_[index];
     blockingBlur_ = true;
     if (entry.isDirectory) {
+        if (callbacks_.onFolderLaunchedInExplorer) {
+            callbacks_.onFolderLaunchedInExplorer(this);
+        }
         if (!dbl::fs::OpenInExplorer(entry.fullPath, false)) {
             dbl::fs::OpenEntry(hwnd_, entry.fullPath);
         }
@@ -2662,6 +2665,9 @@ void BoxWindow::OpenSelectedItems() {
         if (idx >= 0 && idx < static_cast<int>(entries_.size())) {
             blockingBlur_ = true;
             if (entries_[idx].isDirectory) {
+                if (callbacks_.onFolderLaunchedInExplorer) {
+                    callbacks_.onFolderLaunchedInExplorer(this);
+                }
                 if (!dbl::fs::OpenInExplorer(entries_[idx].fullPath, false)) {
                     dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
                 }

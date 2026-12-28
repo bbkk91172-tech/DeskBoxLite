@@ -308,6 +308,63 @@ void RaiseWindowGroup(const std::vector<HWND>& hwnds,
     }
 }
 
+void PlaceWindowGroupBelow(const std::vector<HWND>& hwnds, HWND anchorHwnd) {
+    if (!anchorHwnd || !IsWindow(anchorHwnd) || hwnds.empty()) {
+        return;
+    }
+
+    HWND prev = anchorHwnd;
+    for (HWND h : hwnds) {
+        if (!h || !IsWindow(h) || h == anchorHwnd) {
+            continue;
+        }
+        if (GetWindowLongPtrW(h, GWLP_HWNDPARENT) != 0) {
+            SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+        }
+        if (IsWindowTopMost(h) && !IsWindowTopMost(anchorHwnd)) {
+            SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        SetWindowPos(h, prev, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        prev = h;
+    }
+}
+
+bool AreWindowsBelowAnchor(const std::vector<HWND>& hwnds, HWND anchorHwnd) {
+    if (!anchorHwnd || !IsWindow(anchorHwnd)) {
+        return false;
+    }
+    int anchorRank = -1;
+    int rank = 0;
+    for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
+        if (cur == anchorHwnd) {
+            anchorRank = rank;
+            break;
+        }
+        ++rank;
+    }
+    if (anchorRank < 0) {
+        return false;
+    }
+    for (HWND h : hwnds) {
+        if (!h || !IsWindow(h) || !IsWindowVisible(h) || h == anchorHwnd) {
+            continue;
+        }
+        int r = 0;
+        for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
+            if (cur == h) {
+                if (r <= anchorRank) {
+                    return false;
+                }
+                break;
+            }
+            ++r;
+        }
+    }
+    return true;
+}
+
 void SyncShowDesktopZOrder(const std::vector<HWND>& restingWindows) {
     if (restingWindows.empty()) {
         return;

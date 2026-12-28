@@ -80,7 +80,10 @@ private:
     void ReattachBoxesToDesktop(bool forceBottom = false);
     void RaiseBoxesToForeground();
     void RaiseBoxesAboveWindows(ui::BoxWindow* activeBox);
+    void PlaceBoxesDirectlyBelow(HWND anchorHwnd);
+    void ClearExplorerPin();
     std::vector<HWND> CollectBoxHwnds() const;
+    static bool IsExplorerFolderWindow(HWND hwnd);
     void ScheduleBlurCheck();
     void PerformBlurCheck();
     bool IsOurWindow(HWND hwnd) const;
@@ -130,6 +133,8 @@ private:
     uint64_t lastTaskbarBlurHideMs_ = 0;
     uint64_t lastDesktopBlurHideMs_ = 0;
     uint64_t trayRightClickGuardUntilMs_ = 0;
+    uint64_t pendingExplorerLaunchUntilMs_ = 0;
+    HWND pinnedBelowExplorerHwnd_ = nullptr;
     HICON colorTrayIcon_ = nullptr;
     HICON monoLightTrayIcon_ = nullptr;
     HICON monoDarkTrayIcon_ = nullptr;
