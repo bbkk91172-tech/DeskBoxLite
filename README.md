@@ -6,7 +6,7 @@
 
 **极轻量、原生渲染的 Windows 10/11 桌面收纳盒**
 
-*C++20 · Win32 · Direct2D · 零 .NET / WinUI 依赖 · 显示 20 MB / 隐藏 0.6 MB*
+*C++20 · Win32 · Direct2D · 零 .NET / WinUI 依赖 · 显示 20.7 MB / 隐藏 0.1 MB*
 
 <p>
   <a href="https://github.com/bbkk91172-tech/DeskBoxLite/releases/latest">
@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/C%2B%2B-20%20%2B%20Direct2D-4F46E5?style=flat-square" alt="C++20 + Direct2D" />
-  <img src="https://img.shields.io/badge/Memory-20.0%20MB%20%2F%200.6%20MB%20Idle-10B981?style=flat-square" alt="Memory" />
+  <img src="https://img.shields.io/badge/Memory-20.7%20MB%20%2F%200.1%20MB%20Idle-10B981?style=flat-square" alt="Memory" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License" />
   </a>
@@ -57,8 +57,8 @@
 | :--- | :--- |
 | 安装包体积（`DeskBoxLite_Setup.exe`） | **1.96 MB**（单文件，无外部运行时） |
 | 主程序体积（`DeskBoxLite.exe`） | **1.60 MB**（静态链接 libgcc/libstdc++） |
-| 任务管理器内存（显示在桌面） | **20.0 MB**（CPU `0%` · 磁盘 `0 MB/s`） |
-| 任务管理器内存（隐藏到后台） | **0.6 MB**（自动释放渲染目标与空闲工作集） |
+| 任务管理器内存（显示在桌面） | **20.7 MB**（CPU `0%` · 磁盘 `0 MB/s`） |
+| 任务管理器内存（隐藏到后台） | **0.1 MB**（自动释放渲染目标与空闲工作集） |
 | 真实私有内存（Private Bytes） | **约 32.2 MB**（双格子 120+ 项图标实测峰值；单大格子约 30.5 MB，较初始 95 MB 下降约 68%） |
 | 图标缓存策略 | 按渲染像素尺寸区域重采样降采样 + 分桶字节预算 + 性能模式三档可调 |
 | 单元测试 | **574 / 574** 全部通过，GCC `-Wall -Wextra` **0 警告** |
@@ -66,11 +66,11 @@
 
 ### 📊 任务管理器实测对比
 
-**显示在桌面（20.0 MB · CPU 0%）**
+**显示在桌面（20.7 MB · CPU 0%）**
 
 ![DeskBoxLite 显示在桌面内存占用](assets/memory-visible.png)
 
-**隐藏到后台（0.6 MB · CPU 0%）**
+**隐藏到后台（0.1 MB · CPU 0%）**
 
 ![DeskBoxLite 隐藏后内存占用](assets/memory-hidden.png)
 
