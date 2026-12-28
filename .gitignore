@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.exe
+*.obj
+*.res
+*.res.o
+*.pdb
+*.ilk
+
+# Runtime data & local state
+data/
+*.bak
+*.tmp
+*.log
+backups/
+
+# Editor / OS metadata
+.vscode/
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.user
+*.suo
