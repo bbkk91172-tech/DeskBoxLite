@@ -2621,13 +2621,15 @@ std::vector<std::wstring> BoxWindow::GetSelectedPaths() const {
 void BoxWindow::ActivateEntry(int index) {
     if (index < 0 || index >= static_cast<int>(entries_.size())) return;
     const FileEntry& entry = entries_[index];
+    blockingBlur_ = true;
     if (entry.isDirectory) {
-        NavigateTo(entry.fullPath);
+        if (!dbl::fs::OpenInExplorer(entry.fullPath, false)) {
+            dbl::fs::OpenEntry(hwnd_, entry.fullPath);
+        }
     } else {
-        blockingBlur_ = true;
         dbl::fs::OpenEntry(hwnd_, entry.fullPath);
-        blockingBlur_ = false;
     }
+    blockingBlur_ = false;
 }
 
 std::wstring BoxWindow::DisplayNameFor(const FileEntry& entry) const {
@@ -2659,7 +2661,13 @@ void BoxWindow::OpenSelectedItems() {
     for (int idx : sel) {
         if (idx >= 0 && idx < static_cast<int>(entries_.size())) {
             blockingBlur_ = true;
-            dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
+            if (entries_[idx].isDirectory) {
+                if (!dbl::fs::OpenInExplorer(entries_[idx].fullPath, false)) {
+                    dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
+                }
+            } else {
+                dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
+            }
             blockingBlur_ = false;
         }
     }
