@@ -62,7 +62,7 @@ struct BoxWindowCallbacks {
     std::function<void(BoxWindow* win)> onRequestMapFolder;
     std::function<void(BoxWindow* win)> onRequestDeleteBox;
     std::function<void(BoxWindow* win)> onRequestOpenSettings;
-    std::function<void(BoxWindow* win)> onFolderLaunchedInExplorer;
+    std::function<void(BoxWindow* win)> onItemLaunched;
     std::function<std::vector<dbl::win::SnapTarget>(BoxWindow* self)> onGetSnapTargets;
 };
 
@@ -97,7 +97,7 @@ public:
     void OnBoxesHidden(PerformanceMode mode);
 
     void SetBlurBlocked(bool blocked) { externalBlurBlock_ = blocked; }
-    bool IsBlockingBlur() const { return blockingBlur_ || externalBlurBlock_; }
+    bool IsBlockingBlur() const { return blurBlockDepth_ > 0 || externalBlurBlock_; }
 
     void Invalidate();
 
@@ -112,7 +112,6 @@ private:
 
     enum class HeaderButton {
         None,
-        Back,
         Lock,
         ViewToggle,
         Sort,
@@ -141,7 +140,6 @@ private:
         float gridCellH = 92.0f;
         float totalContentH = 0.0f;
         float maxScroll = 0.0f;
-        D2D1_RECT_F backRect{};
         D2D1_RECT_F titleRect{};
         D2D1_RECT_F btnLockRect{};
         D2D1_RECT_F btnViewRect{};
@@ -181,9 +179,23 @@ private:
     D2D1_RECT_F GetItemRect(int index, const LayoutMetrics& lm) const;
     D2D1_RECT_F GetHeaderButtonRect(HeaderButton btn, const LayoutMetrics& lm) const;
     std::wstring HeaderButtonTooltipText(HeaderButton btn) const;
-    bool IsInSubfolder() const;
-    void NavigateTo(const std::wstring& dirPath);
-    void NavigateUp();
+    struct ScopedBlurBlock {
+        BoxWindow* self = nullptr;
+        explicit ScopedBlurBlock(BoxWindow* s) : self(s) {
+            if (self) ++self->blurBlockDepth_;
+        }
+        ~ScopedBlurBlock() {
+            if (self && self->blurBlockDepth_ > 0) --self->blurBlockDepth_;
+        }
+        ScopedBlurBlock(const ScopedBlurBlock&) = delete;
+        ScopedBlurBlock& operator=(const ScopedBlurBlock&) = delete;
+    };
+
+    void CheckDeferredDeactivation();
+    void StopReorderAutoScroll();
+    void UpdateReorderAutoScroll(int py);
+    bool IsCutEntry(const FileEntry& entry) const;
+    void SyncCutPathsFromClipboard();
     void EnsureItemVisible(int index);
 
     void Render(HDC targetHdc);
@@ -198,7 +210,6 @@ private:
     void DrawTooltipPill(const LayoutMetrics& lm, bool isDark);
     void DrawHeaderButtonTooltip(const LayoutMetrics& lm, bool isDark);
     void DrawPlaceholderIcon(const D2D1_RECT_F& rect, bool isDir, bool isDark);
-    void DrawVectorBack(const D2D1_RECT_F& r, const D2D1_COLOR_F& col);
     void DrawVectorLock(const D2D1_RECT_F& r, const D2D1_COLOR_F& col, bool locked);
     void DrawVectorFolder(const D2D1_RECT_F& r, const D2D1_COLOR_F& col, bool filled);
     void DrawVectorGrid(const D2D1_RECT_F& r, const D2D1_COLOR_F& col);
@@ -256,6 +267,7 @@ private:
     static constexpr UINT_PTR kTimerHeaderTooltipFade = 3003;
     static constexpr UINT_PTR kTimerIconBatch = 3004;
     static constexpr UINT_PTR kTimerToastHide = 3005;
+    static constexpr UINT_PTR kTimerReorderAutoScroll = 3006;
 
     void ShowToast(const std::wstring& message, UINT durationMs = 2200);
     void DrawToastPill(const LayoutMetrics& lm, bool isDark);
@@ -305,7 +317,10 @@ private:
     std::unordered_set<int> marqueeBaseSelection_;
 
     bool dragHoverActive_ = false;
+    bool dragHoverSameDirBlocked_ = false;
     DWORD dragHoverEffect_ = DROPEFFECT_NONE;
+    std::unordered_set<std::wstring> cutPathsLower_;
+    int reorderScrollVelocity_ = 0;
 
     std::vector<dbl::win::SnapTarget> snapTargets_;
     POINT dragStartCursor_{};
@@ -313,7 +328,8 @@ private:
     std::optional<dbl::win::SnapMatch> stickySnapH_;
     std::optional<dbl::win::SnapMatch> stickySnapV_;
 
-    bool blockingBlur_ = false;
+    int blurBlockDepth_ = 0;
+    bool renameHoldingBlur_ = false;
     bool externalBlurBlock_ = false;
 
     bool tooltipVisible_ = false;

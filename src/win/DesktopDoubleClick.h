@@ -17,6 +17,7 @@ public:
 
     // Returns true when two blank-desktop clicks occur within the system double-click interval and rect.
     bool Process(int screenX, int screenY, uint32_t eventTimeMs, bool isDesktopBlank);
+    void UpdateMetrics(uint32_t maxIntervalMs, int doubleClickW, int doubleClickH);
     void Reset();
 
 private:
@@ -49,6 +50,8 @@ public:
 
     // Call from hostHwnd's window procedure when WM_APP_DESKTOP_CLICK arrives.
     void HandleClickMessage(WPARAM wp, LPARAM lp);
+    // Refreshes double-click interval and DPI-scaled tolerance (optional screen point selects monitor DPI).
+    void UpdateMetrics(const POINT* atScreenPt = nullptr);
 
 private:
     static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp);

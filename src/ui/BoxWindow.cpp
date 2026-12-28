@@ -3,11 +3,13 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwctype>
 
 #include "fs/FileOperations.h"
 #include "ui/FluentPopupMenu.h"
@@ -78,6 +80,37 @@ enum BoxMenuCmd : UINT {
     kCmdItemShowMore = 1109,
     kCmdItemEmptyRecycleBin = 1110,
 };
+
+std::wstring ToLowerCopy(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
+}
+
+bool ClipboardHasMoveEffect() {
+    if (!IsClipboardFormatAvailable(CF_HDROP)) {
+        return false;
+    }
+    static UINT fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) {
+        return false;
+    }
+    if (!OpenClipboard(nullptr)) {
+        return false;
+    }
+    bool isMove = false;
+    HANDLE hEffect = GetClipboardData(fmt);
+    if (hEffect && GlobalSize(hEffect) >= sizeof(DWORD)) {
+        const auto* eff = static_cast<const DWORD*>(GlobalLock(hEffect));
+        if (eff) {
+            isMove = (*eff & DROPEFFECT_MOVE) != 0 && (*eff & DROPEFFECT_COPY) == 0;
+            GlobalUnlock(hEffect);
+        }
+    }
+    CloseClipboard();
+    return isMove;
+}
 
 std::wstring JoinPathsForClipboard(const std::vector<std::wstring>& paths) {
     std::wstring joined;
@@ -380,17 +413,35 @@ bool BoxWindow::Create(HINSTANCE hInstance, const AppSettings& settings, bool in
         currentDir_,
         hwnd_,
         [this](bool hovering, DWORD effect) {
-            if (dragHoverActive_ != hovering || dragHoverEffect_ != effect) {
+            const bool sameDir = dropTarget_ && dropTarget_->IsSameDirBlocked();
+            if (dragHoverActive_ != hovering || dragHoverEffect_ != effect || dragHoverSameDirBlocked_ != sameDir) {
                 dragHoverActive_ = hovering;
                 dragHoverEffect_ = effect;
+                dragHoverSameDirBlocked_ = sameDir;
                 Invalidate();
             }
         },
         [this](DWORD /*effect*/) {
             dragHoverActive_ = false;
+            dragHoverSameDirBlocked_ = false;
             dragHoverEffect_ = DROPEFFECT_NONE;
             RefreshDirectory();
         });
+    dropTarget_->SetBlurBlockCallback([this](bool active) {
+        if (active) {
+            ++blurBlockDepth_;
+        } else {
+            if (blurBlockDepth_ > 0) --blurBlockDepth_;
+            CheckDeferredDeactivation();
+        }
+    });
+    dropTarget_->SetDropResultCallback([this](dbl::fs::FileOpResult result) {
+        if (result == dbl::fs::FileOpResult::Failed) {
+            ShowToast(L"拖入失败，请检查目标目录权限或磁盘空间");
+        } else if (result == dbl::fs::FileOpResult::NoOp) {
+            ShowToast(L"文件已在当前文件夹（按 Ctrl 复制）");
+        }
+    });
     RegisterDragDrop(hwnd_, dropTarget_);
 
     RefreshDirectory();
@@ -416,11 +467,13 @@ void BoxWindow::Destroy() {
         KillTimer(hwnd_, kTimerHeaderTooltipFade);
         KillTimer(hwnd_, kTimerIconBatch);
         KillTimer(hwnd_, kTimerToastHide);
+        KillTimer(hwnd_, kTimerReorderAutoScroll);
         HWND h = hwnd_;
         hwnd_ = nullptr;
         DestroyWindow(h);
     }
     iconBatchPending_ = false;
+    reorderScrollVelocity_ = 0;
     toastText_.clear();
 
     if (dropTarget_) {
@@ -437,12 +490,17 @@ void BoxWindow::UpdateConfig(const BoxConfig& cfg, bool reloadDir) {
     }
     if (reloadDir || pathChanged) {
         currentDir_ = dbl::fs::NormalizePath(config_.folderPath);
+        if (pathChanged) {
+            selected_.clear();
+            anchorIndex_ = -1;
+            focusedIndex_ = -1;
+            hoveredIndex_ = -1;
+        }
         scrollOffset_ = 0.0f;
         UpdateDropTargetDir();
         RefreshDirectory();
     } else {
-        const std::vector<std::wstring>* customOrder = IsInSubfolder() ? nullptr : &config_.customOrder;
-        dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, customOrder);
+        dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, &config_.customOrder);
         Invalidate();
     }
 }
@@ -510,7 +568,7 @@ void BoxWindow::ApplyPerformanceAndFileSettings() {
     if (!settings_.showHeaderActions && headerActionsTargetShow_) {
         headerActionsTargetShow_ = false;
         headerActionsAlpha_ = 0.0f;
-        if (hoveredBtn_ != HeaderButton::Back && hoveredBtn_ != HeaderButton::None) {
+        if (hoveredBtn_ != HeaderButton::None) {
             hoveredBtn_ = HeaderButton::None;
         }
     }
@@ -524,8 +582,8 @@ void BoxWindow::RefreshDirectory() {
         }
     }
 
-    const std::vector<std::wstring>* customOrder = IsInSubfolder() ? nullptr : &config_.customOrder;
-    entries_ = dbl::fs::EnumerateDirectory(currentDir_, config_.sortField, config_.sortAscending, customOrder);
+    entries_ = dbl::fs::EnumerateDirectory(currentDir_, config_.sortField, config_.sortAscending, &config_.customOrder);
+    SyncCutPathsFromClipboard();
 
     selected_.clear();
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
@@ -624,35 +682,64 @@ void BoxWindow::UpdateDropTargetDir() {
     }
 }
 
-bool BoxWindow::IsInSubfolder() const {
-    return !dbl::fs::ArePathsEqual(currentDir_, config_.folderPath) &&
-           dbl::fs::IsSubpathOf(currentDir_, config_.folderPath);
+void BoxWindow::CheckDeferredDeactivation() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    HWND fg = GetForegroundWindow();
+    if (fg != hwnd_ && !IsChild(hwnd_, fg) && callbacks_.onDeactivated) {
+        callbacks_.onDeactivated(this);
+    }
 }
 
-void BoxWindow::NavigateTo(const std::wstring& dirPath) {
-    std::wstring norm = dbl::fs::NormalizePath(dirPath);
-    if (norm.empty()) return;
-    StopTooltipTimer(true);
-    currentDir_ = norm;
-    selected_.clear();
-    anchorIndex_ = -1;
-    focusedIndex_ = -1;
-    hoveredIndex_ = -1;
-    scrollOffset_ = 0.0f;
-    UpdateDropTargetDir();
-    RefreshDirectory();
+void BoxWindow::StopReorderAutoScroll() {
+    reorderScrollVelocity_ = 0;
+    if (hwnd_ && IsWindow(hwnd_)) {
+        KillTimer(hwnd_, kTimerReorderAutoScroll);
+    }
 }
 
-void BoxWindow::NavigateUp() {
-    if (!IsInSubfolder()) return;
-    std::wstring parent = dbl::fs::GetParentDirectory(currentDir_);
-    if (!parent.empty()) {
-        if (dbl::fs::IsSubpathOf(parent, config_.folderPath) ||
-            dbl::fs::ArePathsEqual(parent, config_.folderPath)) {
-            NavigateTo(parent);
-        } else {
-            NavigateTo(config_.folderPath);
+void BoxWindow::UpdateReorderAutoScroll(int py) {
+    if (!reorderDragActive_ || !hwnd_) {
+        StopReorderAutoScroll();
+        return;
+    }
+    const LayoutMetrics lm = ComputeLayout();
+    if (lm.maxScroll <= 0.0f) {
+        StopReorderAutoScroll();
+        return;
+    }
+    const float dipY = ToDip(py);
+    const float edgeZone = 28.0f;
+    int vel = 0;
+    if (dipY < lm.viewportTop + edgeZone) {
+        const float ratio = std::clamp((lm.viewportTop + edgeZone - dipY) / edgeZone, 0.0f, 1.0f);
+        vel = -std::max(4, static_cast<int>(std::lround(6.0f + ratio * 14.0f)));
+    } else if (dipY > lm.viewportBottom - edgeZone) {
+        const float ratio = std::clamp((dipY - (lm.viewportBottom - edgeZone)) / edgeZone, 0.0f, 1.0f);
+        vel = std::max(4, static_cast<int>(std::lround(6.0f + ratio * 14.0f)));
+    }
+    if (vel != 0) {
+        if (reorderScrollVelocity_ == 0) {
+            SetTimer(hwnd_, kTimerReorderAutoScroll, 30, nullptr);
         }
+        reorderScrollVelocity_ = vel;
+    } else {
+        StopReorderAutoScroll();
+    }
+}
+
+bool BoxWindow::IsCutEntry(const FileEntry& entry) const {
+    if (cutPathsLower_.empty()) {
+        return false;
+    }
+    return cutPathsLower_.count(ToLowerCopy(dbl::fs::NormalizePath(entry.fullPath))) > 0;
+}
+
+void BoxWindow::SyncCutPathsFromClipboard() {
+    if (cutPathsLower_.empty()) {
+        return;
+    }
+    if (!ClipboardHasMoveEffect()) {
+        cutPathsLower_.clear();
     }
 }
 
@@ -783,14 +870,7 @@ BoxWindow::LayoutMetrics BoxWindow::ComputeLayout() const {
         rx -= 2.0f;
     }
 
-    float lx = 10.0f;
-    if (IsInSubfolder()) {
-        lm.backRect = D2D1::RectF(lx - 4.0f, btnTop, lx + 22.0f, btnTop + kBtnSize);
-        lx += 24.0f;
-    } else {
-        lm.backRect = D2D1::RectF(0, 0, 0, 0);
-    }
-
+    const float lx = 10.0f;
     float titleRight = (headerActionsAlpha_ > 0.05f)
         ? rx
         : (config_.positionLocked ? (lm.btnLockRect.left - 4.0f) : (lm.width - 12.0f));
@@ -876,7 +956,8 @@ int BoxWindow::HitTestItem(float dipX, float dipY, const LayoutMetrics& lm) cons
     float relY = dipY - lm.viewportTop + scrollOffset_;
     if (relY < 0) return -1;
     int idx = static_cast<int>(relY / lm.gridCellH);
-    return (idx >= 0 && idx < count) ? idx : -1;
+    if (idx < 0 || idx >= count) return -1;
+    return PtInRectF(GetItemRect(idx, lm), dipX, dipY) ? idx : -1;
 }
 
 int BoxWindow::ComputeReorderInsertIndex(float dipX, float dipY, const LayoutMetrics& lm) const {
@@ -929,7 +1010,6 @@ void BoxWindow::SnapshotCustomOrderFromEntries() {
 
 BoxWindow::HeaderButton BoxWindow::HitTestHeaderButton(float dipX, float dipY, const LayoutMetrics& lm) const {
     if (dipY < 0.0f || dipY > lm.headerH) return HeaderButton::None;
-    if (IsInSubfolder() && PtInRectF(lm.backRect, dipX, dipY)) return HeaderButton::Back;
     if ((config_.positionLocked || (settings_.showHeaderActions && (mouseInside_ || headerActionsAlpha_ > 0.05f))) &&
         PtInRectF(lm.btnLockRect, dipX, dipY)) {
         return HeaderButton::Lock;
@@ -945,7 +1025,6 @@ BoxWindow::HeaderButton BoxWindow::HitTestHeaderButton(float dipX, float dipY, c
 
 D2D1_RECT_F BoxWindow::GetHeaderButtonRect(HeaderButton btn, const LayoutMetrics& lm) const {
     switch (btn) {
-        case HeaderButton::Back: return lm.backRect;
         case HeaderButton::ViewToggle: return lm.btnViewRect;
         case HeaderButton::Sort: return lm.btnSortRect;
         case HeaderButton::OpenExplorer: return lm.btnOpenRect;
@@ -957,14 +1036,16 @@ D2D1_RECT_F BoxWindow::GetHeaderButtonRect(HeaderButton btn, const LayoutMetrics
 
 std::wstring BoxWindow::HeaderButtonTooltipText(HeaderButton btn) const {
     switch (btn) {
-        case HeaderButton::Back: return L"返回上一级";
         case HeaderButton::ViewToggle:
             return config_.viewMode == ViewMode::IconGrid ? L"切换为列表视图" : L"切换为图标视图";
         case HeaderButton::Sort: return L"排序方式";
         case HeaderButton::OpenExplorer: return L"在资源管理器中打开";
         case HeaderButton::More: return L"更多选项";
         case HeaderButton::Lock:
-            return config_.positionLocked ? L"解锁位置" : L"锁定位置";
+            if (config_.positionLocked && config_.sizeLocked) return L"解锁位置（大小已锁定）";
+            if (config_.positionLocked) return L"解锁位置";
+            if (config_.sizeLocked) return L"锁定位置（大小已锁定）";
+            return L"锁定位置";
         default: return L"";
     }
 }
@@ -1113,6 +1194,15 @@ void BoxWindow::Render(HDC targetHdc) {
         rt_->DrawRoundedRectangle(rr, brush_, 1.0f);
     }
 
+    // Subtle bottom-right corner indicator when window size is locked
+    if (config_.sizeLocked) {
+        brush_->SetColor(Accent(0.65f));
+        const float cx = lm.width - 6.0f;
+        const float cy = lm.height - 6.0f;
+        rt_->DrawLine(D2D1::Point2F(cx - 5.0f, cy), D2D1::Point2F(cx, cy), brush_, 1.5f);
+        rt_->DrawLine(D2D1::Point2F(cx, cy - 5.0f), D2D1::Point2F(cx, cy), brush_, 1.5f);
+    }
+
     // Visual magnetic snap feedback (crisp 2.5 DIP accent glow line along snapped edges)
     if (stickySnapH_.has_value() || stickySnapV_.has_value()) {
         const float lineW = 2.5f;
@@ -1157,15 +1247,7 @@ void BoxWindow::Render(HDC targetHdc) {
 }
 
 void BoxWindow::DrawHeader(const LayoutMetrics& lm, bool isDark) {
-    float lx = 12.0f;
-    if (IsInSubfolder()) {
-        if (hoveredBtn_ == HeaderButton::Back) {
-            brush_->SetColor(HoverFill(isDark));
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(lm.backRect, 5.0f, 5.0f), brush_);
-        }
-        DrawVectorBack(lm.backRect, TextPrimary(isDark, 0.90f));
-        lx += 24.0f;
-    }
+    const float lx = 12.0f;
 
     // Folder glyph next to title
     D2D1_RECT_F fRect = D2D1::RectF(lx, (lm.headerH - 14.0f) * 0.5f, lx + 16.0f, (lm.headerH + 14.0f) * 0.5f);
@@ -1182,13 +1264,7 @@ void BoxWindow::DrawHeader(const LayoutMetrics& lm, bool isDark) {
         brush_->SetColor(Accent(0.88f));
         rt_->DrawRoundedRectangle(rr, brush_, 1.25f);
     } else if (renameMode_ != RenameMode::BoxTitle) {
-        std::wstring titleText = config_.title.empty() ? L"收纳盒" : config_.title;
-        if (IsInSubfolder()) {
-            std::wstring sub = dbl::fs::GetFileName(currentDir_);
-            if (!sub.empty()) {
-                titleText += L" / " + sub;
-            }
-        }
+        const std::wstring titleText = config_.title.empty() ? L"收纳盒" : config_.title;
         brush_->SetColor(TextPrimary(isDark, 0.95f));
         rt_->DrawTextW(
             titleText.c_str(),
@@ -1296,9 +1372,10 @@ void BoxWindow::DrawGridItem(int index, const D2D1_RECT_F& cell, bool isDark) {
         iconTop + kGridIconSize);
 
     int iconPx = std::clamp(ToPx(kGridIconSize), 16, dbl::fs::IconCache::kMaxThumbSizePx);
+    const bool isCut = IsCutEntry(entry);
     ID2D1Bitmap* bmp = GetOrCreateItemBitmap(entry, iconPx);
     if (bmp) {
-        rt_->DrawBitmap(bmp, iconRect, isDragged ? 0.48f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt_->DrawBitmap(bmp, iconRect, (isDragged || isCut) ? 0.48f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
         DrawPlaceholderIcon(iconRect, entry.isDirectory, isDark);
     }
@@ -1310,7 +1387,7 @@ void BoxWindow::DrawGridItem(int index, const D2D1_RECT_F& cell, bool isDark) {
             cell.right - 2.0f,
             cell.bottom - 2.0f);
         std::wstring label = DisplayNameFor(entry);
-        float textAlpha = isDragged ? 0.52f : (entry.isHidden ? 0.60f : 0.94f);
+        float textAlpha = (isDragged || isCut) ? 0.52f : (entry.isHidden ? 0.60f : 0.94f);
         brush_->SetColor(TextPrimary(isDark, textAlpha));
         rt_->DrawTextW(
             label.c_str(),
@@ -1356,9 +1433,10 @@ void BoxWindow::DrawListItem(int index, const D2D1_RECT_F& row, bool isDark) {
         cy + kListIconSize * 0.5f);
 
     int iconPx = std::clamp(ToPx(kListIconSize), 16, 48);
+    const bool isCut = IsCutEntry(entry);
     ID2D1Bitmap* bmp = GetOrCreateItemBitmap(entry, iconPx);
     if (bmp) {
-        rt_->DrawBitmap(bmp, iconRect, isDragged ? 0.48f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt_->DrawBitmap(bmp, iconRect, (isDragged || isCut) ? 0.48f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
         DrawPlaceholderIcon(iconRect, entry.isDirectory, isDark);
     }
@@ -1375,7 +1453,7 @@ void BoxWindow::DrawListItem(int index, const D2D1_RECT_F& row, bool isDark) {
             std::max(iconRect.right + 24.0f, row.right - metaReserve),
             row.bottom);
         std::wstring label = DisplayNameFor(entry);
-        float textAlpha = isDragged ? 0.52f : (entry.isHidden ? 0.60f : 0.94f);
+        float textAlpha = (isDragged || isCut) ? 0.52f : (entry.isHidden ? 0.60f : 0.94f);
         brush_->SetColor(TextPrimary(isDark, textAlpha));
         rt_->DrawTextW(
             label.c_str(),
@@ -1475,12 +1553,19 @@ void BoxWindow::DrawDragOverlay(const LayoutMetrics& lm, bool isDark) {
         brush_, 2.0f);
 
     const wchar_t* label = L"放置到此处";
+    float pillW = 136.0f;
     if (dragHoverEffect_ & DROPEFFECT_LINK) label = L"创建快捷方式";
     else if (dragHoverEffect_ & DROPEFFECT_COPY) label = L"复制至此";
     else if (dragHoverEffect_ & DROPEFFECT_MOVE) label = L"移动至此";
-    else if (dragHoverEffect_ == DROPEFFECT_NONE) label = L"无法放置到此处";
+    else if (dragHoverEffect_ == DROPEFFECT_NONE) {
+        if (dragHoverSameDirBlocked_) {
+            label = L"已在当前文件夹（按 Ctrl 复制）";
+            pillW = std::min(220.0f, std::max(140.0f, lm.width - 16.0f));
+        } else {
+            label = L"无法放置到此处";
+        }
+    }
 
-    float pillW = 136.0f;
     float pillH = 34.0f;
     float cx = lm.width * 0.5f;
     float cy = lm.headerH + (lm.height - lm.headerH) * 0.5f;
@@ -1795,15 +1880,6 @@ void BoxWindow::DrawPlaceholderIcon(const D2D1_RECT_F& rect, bool isDir, bool is
     }
 }
 
-void BoxWindow::DrawVectorBack(const D2D1_RECT_F& r, const D2D1_COLOR_F& col) {
-    float cx = (r.left + r.right) * 0.5f;
-    float cy = (r.top + r.bottom) * 0.5f;
-    brush_->SetColor(col);
-    rt_->DrawLine(D2D1::Point2F(cx + 5.0f, cy), D2D1::Point2F(cx - 5.0f, cy), brush_, 1.5f);
-    rt_->DrawLine(D2D1::Point2F(cx - 5.0f, cy), D2D1::Point2F(cx - 1.0f, cy - 4.0f), brush_, 1.5f);
-    rt_->DrawLine(D2D1::Point2F(cx - 5.0f, cy), D2D1::Point2F(cx - 1.0f, cy + 4.0f), brush_, 1.5f);
-}
-
 void BoxWindow::DrawVectorLock(const D2D1_RECT_F& r, const D2D1_COLOR_F& col, bool locked) {
     float cx = (r.left + r.right) * 0.5f;
     float cy = (r.top + r.bottom) * 0.5f;
@@ -2033,6 +2109,31 @@ void BoxWindow::OnTimer(UINT_PTR timerId) {
         }
         return;
     }
+
+    if (timerId == kTimerReorderAutoScroll) {
+        if (!reorderDragActive_ || reorderScrollVelocity_ == 0) {
+            StopReorderAutoScroll();
+            return;
+        }
+        const LayoutMetrics lm = ComputeLayout();
+        if (lm.maxScroll <= 0.0f) {
+            StopReorderAutoScroll();
+            return;
+        }
+        const float nextScroll = std::clamp(
+            scrollOffset_ + static_cast<float>(reorderScrollVelocity_),
+            0.0f,
+            lm.maxScroll);
+        if (std::fabs(nextScroll - scrollOffset_) > 0.01f) {
+            scrollOffset_ = nextScroll;
+            POINT cur{};
+            if (GetCursorPos(&cur) && ScreenToClient(hwnd_, &cur)) {
+                reorderInsertIndex_ = ComputeReorderInsertIndex(ToDip(cur.x), ToDip(cur.y), lm);
+            }
+            Invalidate();
+        }
+        return;
+    }
 }
 
 void BoxWindow::UpdateHoverState(int px, int py) {
@@ -2143,31 +2244,32 @@ void BoxWindow::OnMouseMove(int px, int py) {
         return;
     }
 
-    // Active in-box drag-to-reorder; seamlessly switch to OLE drag-out when leaving client rect
+    // Active in-box drag-to-reorder; switch to OLE drag-out only after leaving by a small hysteresis margin
     if (reorderDragActive_) {
         RECT clientRc{};
         GetClientRect(hwnd_, &clientRc);
-        if (px < 0 || py < 0 || px >= clientRc.right || py >= clientRc.bottom) {
+        const int marginPx = ToPx(14.0f);
+        if (px < -marginPx || py < -marginPx ||
+            px >= clientRc.right + marginPx || py >= clientRc.bottom + marginPx) {
             reorderDragActive_ = false;
             reorderInsertIndex_ = -1;
+            StopReorderAutoScroll();
             ReleaseCapture();
             std::vector<std::wstring> paths = GetSelectedPaths();
             if (!paths.empty()) {
                 StopTooltipTimer(true);
-                blockingBlur_ = true;
-                dbl::fs::StartFileDrag(hwnd_, paths, nullptr);
-                blockingBlur_ = false;
-                RefreshDirectory();
-                // Bug #8 fix: if Explorer kept focus after drag-out, trigger blur check
-                HWND fg = GetForegroundWindow();
-                if (fg != hwnd_ && !IsChild(hwnd_, fg) && callbacks_.onDeactivated) {
-                    callbacks_.onDeactivated(this);
+                {
+                    ScopedBlurBlock guard(this);
+                    dbl::fs::StartFileDrag(hwnd_, paths, nullptr);
                 }
+                RefreshDirectory();
+                CheckDeferredDeactivation();
             } else {
                 Invalidate();
             }
             return;
         }
+        UpdateReorderAutoScroll(py);
         int newInsert = ComputeReorderInsertIndex(ToDip(px), ToDip(py), lm);
         if (newInsert != reorderInsertIndex_) {
             reorderInsertIndex_ = newInsert;
@@ -2176,7 +2278,7 @@ void BoxWindow::OnMouseMove(int px, int py) {
         return;
     }
 
-    // Drag detection (> 5px): in-box reorder at root folder, OLE drag-out inside subfolder or outside box
+    // Drag detection (> 5px): in-box reorder inside box, OLE drag-out outside box
     if (mouseDownOnItem_ && (GetKeyState(VK_LBUTTON) & 0x8000)) {
         int dx = px - mouseDownPt_.x;
         int dy = py - mouseDownPt_.y;
@@ -2184,11 +2286,12 @@ void BoxWindow::OnMouseMove(int px, int py) {
             RECT clientRc{};
             GetClientRect(hwnd_, &clientRc);
             const bool insideBox = (px >= 0 && py >= 0 && px < clientRc.right && py < clientRc.bottom);
-            if (!IsInSubfolder() && insideBox) {
+            if (insideBox) {
                 mouseDownOnItem_ = false;
                 reorderDragActive_ = true;
                 StopTooltipTimer(true);
                 reorderInsertIndex_ = ComputeReorderInsertIndex(ToDip(px), ToDip(py), lm);
+                UpdateReorderAutoScroll(py);
                 Invalidate();
                 return;
             }
@@ -2197,15 +2300,12 @@ void BoxWindow::OnMouseMove(int px, int py) {
             std::vector<std::wstring> paths = GetSelectedPaths();
             if (!paths.empty()) {
                 StopTooltipTimer();
-                blockingBlur_ = true;
-                dbl::fs::StartFileDrag(hwnd_, paths, nullptr);
-                blockingBlur_ = false;
-                RefreshDirectory();
-                // Bug #8 fix: if Explorer kept focus after drag-out, trigger blur check
-                HWND fg = GetForegroundWindow();
-                if (fg != hwnd_ && !IsChild(hwnd_, fg) && callbacks_.onDeactivated) {
-                    callbacks_.onDeactivated(this);
+                {
+                    ScopedBlurBlock guard(this);
+                    dbl::fs::StartFileDrag(hwnd_, paths, nullptr);
                 }
+                RefreshDirectory();
+                CheckDeferredDeactivation();
             }
             return;
         }
@@ -2321,10 +2421,11 @@ void BoxWindow::OnLButtonUp(int px, int py) {
         reorderDragActive_ = false;
         reorderInsertIndex_ = -1;
         mouseDownOnItem_ = false;
+        StopReorderAutoScroll();
         ReleaseCapture();
 
         const std::vector<int> sel = GetOrderedSelection();
-        if (!IsInSubfolder() && insertIdx >= 0 && !sel.empty()) {
+        if (insertIdx >= 0 && !sel.empty()) {
             std::vector<std::wstring> beforeNames;
             beforeNames.reserve(entries_.size());
             for (const auto& e : entries_) {
@@ -2376,6 +2477,15 @@ void BoxWindow::OnLButtonUp(int px, int py) {
     if (marqueeActive_) {
         marqueeActive_ = false;
         ReleaseCapture();
+        if (!selected_.empty()) {
+            const int firstSel = GetOrderedSelection().front();
+            if (anchorIndex_ < 0 || !selected_.count(anchorIndex_)) {
+                anchorIndex_ = firstSel;
+            }
+            if (focusedIndex_ < 0 || !selected_.count(focusedIndex_)) {
+                focusedIndex_ = firstSel;
+            }
+        }
         Invalidate();
         return;
     }
@@ -2409,8 +2519,8 @@ void BoxWindow::OnLButtonDblClk(int px, int py) {
     float dipY = ToDip(py);
     LayoutMetrics lm = ComputeLayout();
 
-    // Double-click title -> inline rename box title
-    if (dipY <= lm.headerH && PtInRectF(lm.titleRect, dipX, dipY)) {
+    // Double-click anywhere in header (outside buttons) -> inline rename box title (matches WM_NCLBUTTONDBLCLK)
+    if (dipY <= lm.headerH && HitTestHeaderButton(dipX, dipY, lm) == HeaderButton::None) {
         StartInlineTitleRename();
         return;
     }
@@ -2427,9 +2537,13 @@ void BoxWindow::OnRButtonUp(int px, int py) {
         reorderDragActive_ = false;
         reorderInsertIndex_ = -1;
         mouseDownOnItem_ = false;
+        StopReorderAutoScroll();
         ReleaseCapture();
         Invalidate();
         return;
+    }
+    if (renameMode_ != RenameMode::None) {
+        CommitInlineRename();
     }
     SetFocus(hwnd_);
     StopTooltipTimer(true);
@@ -2466,6 +2580,15 @@ void BoxWindow::OnMouseWheel(int delta) {
     if (lm.maxScroll <= 0.0f) return;
     float lines = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
     scrollOffset_ = std::clamp(scrollOffset_ - lines * kWheelStep, 0.0f, lm.maxScroll);
+    StopTooltipTimer(false);
+    if (hwnd_) {
+        POINT cur{};
+        RECT clientRc{};
+        if (GetCursorPos(&cur) && ScreenToClient(hwnd_, &cur) && GetClientRect(hwnd_, &clientRc) &&
+            PtInRect(&clientRc, cur)) {
+            UpdateHoverState(cur.x, cur.y);
+        }
+    }
     Invalidate();
 }
 
@@ -2475,6 +2598,7 @@ void BoxWindow::OnKeyDown(WPARAM vk) {
             reorderDragActive_ = false;
             reorderInsertIndex_ = -1;
             mouseDownOnItem_ = false;
+            StopReorderAutoScroll();
             ReleaseCapture();
             Invalidate();
             return;
@@ -2484,10 +2608,6 @@ void BoxWindow::OnKeyDown(WPARAM vk) {
             selected_.clear();
             anchorIndex_ = -1;
             Invalidate();
-            return;
-        }
-        if (IsInSubfolder()) {
-            NavigateUp();
             return;
         }
         return;
@@ -2502,8 +2622,8 @@ void BoxWindow::OnKeyDown(WPARAM vk) {
     }
     if (ctrl && shift && vk == 'C') {
         std::vector<std::wstring> paths = GetSelectedPaths();
-        if (!paths.empty()) {
-            dbl::fs::CopyTextToClipboard(hwnd_, JoinPathsForClipboard(paths));
+        if (!paths.empty() && dbl::fs::CopyTextToClipboard(hwnd_, JoinPathsForClipboard(paths))) {
+            ShowToast(L"已复制文件路径");
         }
         return;
     }
@@ -2531,9 +2651,6 @@ void BoxWindow::OnKeyDown(WPARAM vk) {
             break;
         case VK_DELETE:
             DeleteSelectedItems();
-            break;
-        case VK_BACK:
-            NavigateUp();
             break;
         case VK_F5:
             RefreshDirectory();
@@ -2621,18 +2738,23 @@ std::vector<std::wstring> BoxWindow::GetSelectedPaths() const {
 void BoxWindow::ActivateEntry(int index) {
     if (index < 0 || index >= static_cast<int>(entries_.size())) return;
     const FileEntry& entry = entries_[index];
-    blockingBlur_ = true;
-    if (entry.isDirectory) {
-        if (callbacks_.onFolderLaunchedInExplorer) {
-            callbacks_.onFolderLaunchedInExplorer(this);
+    bool launched = false;
+    {
+        ScopedBlurBlock guard(this);
+        if (entry.isDirectory) {
+            launched = dbl::fs::OpenInExplorer(entry.fullPath, false) ||
+                       dbl::fs::OpenEntry(hwnd_, entry.fullPath);
+        } else {
+            launched = dbl::fs::OpenEntry(hwnd_, entry.fullPath);
         }
-        if (!dbl::fs::OpenInExplorer(entry.fullPath, false)) {
-            dbl::fs::OpenEntry(hwnd_, entry.fullPath);
+    }
+    if (launched) {
+        if (callbacks_.onItemLaunched) {
+            callbacks_.onItemLaunched(this);
         }
     } else {
-        dbl::fs::OpenEntry(hwnd_, entry.fullPath);
+        CheckDeferredDeactivation();
     }
-    blockingBlur_ = false;
 }
 
 std::wstring BoxWindow::DisplayNameFor(const FileEntry& entry) const {
@@ -2661,51 +2783,81 @@ void BoxWindow::OpenSelectedItems() {
         ActivateEntry(sel[0]);
         return;
     }
-    for (int idx : sel) {
-        if (idx >= 0 && idx < static_cast<int>(entries_.size())) {
-            blockingBlur_ = true;
-            if (entries_[idx].isDirectory) {
-                if (callbacks_.onFolderLaunchedInExplorer) {
-                    callbacks_.onFolderLaunchedInExplorer(this);
+    bool anyLaunched = false;
+    {
+        ScopedBlurBlock guard(this);
+        for (int idx : sel) {
+            if (idx >= 0 && idx < static_cast<int>(entries_.size())) {
+                bool ok = false;
+                if (entries_[idx].isDirectory) {
+                    ok = dbl::fs::OpenInExplorer(entries_[idx].fullPath, false) ||
+                         dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
+                } else {
+                    ok = dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
                 }
-                if (!dbl::fs::OpenInExplorer(entries_[idx].fullPath, false)) {
-                    dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
-                }
-            } else {
-                dbl::fs::OpenEntry(hwnd_, entries_[idx].fullPath);
+                anyLaunched = anyLaunched || ok;
             }
-            blockingBlur_ = false;
         }
+    }
+    if (anyLaunched) {
+        if (callbacks_.onItemLaunched) {
+            callbacks_.onItemLaunched(this);
+        }
+    } else {
+        CheckDeferredDeactivation();
     }
 }
 
 void BoxWindow::DeleteSelectedItems() {
     std::vector<std::wstring> paths = GetSelectedPaths();
     if (paths.empty()) return;
-    blockingBlur_ = true;
-    const bool ok = dbl::fs::DeleteToRecycleBin(hwnd_, paths);
-    blockingBlur_ = false;
-    if (!ok) {
+    dbl::fs::FileOpResult res = dbl::fs::FileOpResult::Failed;
+    {
+        ScopedBlurBlock guard(this);
+        res = dbl::fs::DeleteToRecycleBinEx(hwnd_, paths);
+    }
+    if (res == dbl::fs::FileOpResult::Failed) {
         ShowToast(L"删除失败，部分文件可能被占用或无权限");
     }
-    RefreshDirectory();
+    if (res != dbl::fs::FileOpResult::Cancelled) {
+        RefreshDirectory();
+    }
+    CheckDeferredDeactivation();
 }
 
 void BoxWindow::CopyOrCutSelected(bool cut) {
     std::vector<std::wstring> paths = GetSelectedPaths();
     if (paths.empty()) return;
-    dbl::fs::CopyOrCutToClipboard(hwnd_, paths, cut);
+    if (dbl::fs::CopyOrCutToClipboard(hwnd_, paths, cut)) {
+        cutPathsLower_.clear();
+        if (cut) {
+            for (const auto& p : paths) {
+                cutPathsLower_.insert(ToLowerCopy(dbl::fs::NormalizePath(p)));
+            }
+        }
+        Invalidate();
+    }
 }
 
 void BoxWindow::PasteIntoCurrentDir() {
     if (!dbl::fs::HasClipboardFiles()) return;
-    blockingBlur_ = true;
-    const bool ok = dbl::fs::PasteFromClipboard(hwnd_, currentDir_);
-    blockingBlur_ = false;
-    if (!ok) {
-        ShowToast(L"粘贴失败，请检查目标目录权限或磁盘空间");
+    dbl::fs::FileOpResult res = dbl::fs::FileOpResult::Failed;
+    {
+        ScopedBlurBlock guard(this);
+        res = dbl::fs::PasteFromClipboardEx(hwnd_, currentDir_);
     }
-    RefreshDirectory();
+    if (res == dbl::fs::FileOpResult::Failed) {
+        ShowToast(L"粘贴失败，请检查目标目录权限或磁盘空间");
+    } else if (res == dbl::fs::FileOpResult::NoOp) {
+        ShowToast(L"文件已在当前文件夹中");
+    }
+    if (res == dbl::fs::FileOpResult::Succeeded) {
+        cutPathsLower_.clear();
+        RefreshDirectory();
+    } else if (res == dbl::fs::FileOpResult::Failed) {
+        RefreshDirectory();
+    }
+    CheckDeferredDeactivation();
 }
 
 // ============================================================================
@@ -2721,9 +2873,6 @@ void BoxWindow::HandleHeaderButtonClick(HeaderButton btn) {
     };
 
     switch (btn) {
-        case HeaderButton::Back:
-            NavigateUp();
-            break;
         case HeaderButton::Lock:
             config_.positionLocked = !config_.positionLocked;
             if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(this);
@@ -2738,9 +2887,19 @@ void BoxWindow::HandleHeaderButtonClick(HeaderButton btn) {
         case HeaderButton::Sort:
             ShowSortMenu(btnBottomScreen(lm.btnSortRect));
             break;
-        case HeaderButton::OpenExplorer:
-            dbl::fs::OpenInExplorer(currentDir_, false);
+        case HeaderButton::OpenExplorer: {
+            bool launched = false;
+            {
+                ScopedBlurBlock guard(this);
+                launched = dbl::fs::OpenInExplorer(currentDir_, false);
+            }
+            if (launched && callbacks_.onItemLaunched) {
+                callbacks_.onItemLaunched(this);
+            } else if (!launched) {
+                CheckDeferredDeactivation();
+            }
             break;
+        }
         case HeaderButton::More:
             ShowMoreMenu(btnBottomScreen(lm.btnMoreRect));
             break;
@@ -2768,12 +2927,15 @@ void BoxWindow::ShowSortMenu(POINT screenPt) {
     opts.material = settings_.material;
     opts.opacity = settings_.backgroundOpacity;
 
-    blockingBlur_ = true;
-    SetForegroundWindow(hwnd_);
-    UINT cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
-    blockingBlur_ = false;
+    UINT cmd = 0;
+    {
+        ScopedBlurBlock guard(this);
+        SetForegroundWindow(hwnd_);
+        cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
+    }
 
     if (cmd) HandleCommonBoxMenuCommand(cmd);
+    else CheckDeferredDeactivation();
 }
 
 void BoxWindow::ShowMoreMenu(POINT screenPt) {
@@ -2827,12 +2989,15 @@ void BoxWindow::ShowEmptyContextMenu(POINT screenPt) {
     opts.material = settings_.material;
     opts.opacity = settings_.backgroundOpacity;
 
-    blockingBlur_ = true;
-    SetForegroundWindow(hwnd_);
-    UINT cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
-    blockingBlur_ = false;
+    UINT cmd = 0;
+    {
+        ScopedBlurBlock guard(this);
+        SetForegroundWindow(hwnd_);
+        cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
+    }
 
     if (cmd) HandleCommonBoxMenuCommand(cmd);
+    else CheckDeferredDeactivation();
 }
 
 void BoxWindow::ShowItemContextMenu(POINT screenPt) {
@@ -2841,12 +3006,19 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
     if (sel.empty() || paths.empty()) return;
 
     auto showFullShellMenu = [&]() {
-        blockingBlur_ = true;
-        SetForegroundWindow(hwnd_);
-        shellMenu_.ShowForPaths(hwnd_, paths, screenPt);
-        PostMessageW(hwnd_, WM_NULL, 0, 0);
-        blockingBlur_ = false;
+        bool likelyLaunched = false;
+        {
+            ScopedBlurBlock guard(this);
+            SetForegroundWindow(hwnd_);
+            shellMenu_.ShowForPaths(hwnd_, paths, screenPt, &likelyLaunched);
+            PostMessageW(hwnd_, WM_NULL, 0, 0);
+        }
         RefreshDirectory();
+        if (likelyLaunched && callbacks_.onItemLaunched) {
+            callbacks_.onItemLaunched(this);
+        } else {
+            CheckDeferredDeactivation();
+        }
     };
 
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
@@ -2894,24 +3066,37 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
     opts.material = settings_.material;
     opts.opacity = settings_.backgroundOpacity;
 
-    blockingBlur_ = true;
-    SetForegroundWindow(hwnd_);
-    UINT cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
-    blockingBlur_ = false;
+    UINT cmd = 0;
+    {
+        ScopedBlurBlock guard(this);
+        SetForegroundWindow(hwnd_);
+        cmd = ShowFluentPopupMenu(hwnd_, d2d_, items, screenPt, opts);
+    }
 
     switch (cmd) {
         case kCmdItemOpen:
             OpenSelectedItems();
             break;
         case kCmdItemEmptyRecycleBin:
-            blockingBlur_ = true;
-            dbl::fs::EmptyRecycleBinWithPrompt(hwnd_);
-            blockingBlur_ = false;
+            {
+                ScopedBlurBlock guard(this);
+                dbl::fs::EmptyRecycleBinWithPrompt(hwnd_);
+            }
             RefreshDirectory();
+            CheckDeferredDeactivation();
             break;
         case kCmdItemShowInExplorer:
             if (!paths.empty()) {
-                dbl::fs::OpenInExplorer(paths[0], true);
+                bool launched = false;
+                {
+                    ScopedBlurBlock guard(this);
+                    launched = dbl::fs::OpenInExplorer(paths[0], true);
+                }
+                if (launched && callbacks_.onItemLaunched) {
+                    callbacks_.onItemLaunched(this);
+                } else if (!launched) {
+                    CheckDeferredDeactivation();
+                }
             }
             break;
         case kCmdItemCut:
@@ -2921,7 +3106,9 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
             CopyOrCutSelected(false);
             break;
         case kCmdItemCopyPath:
-            dbl::fs::CopyTextToClipboard(hwnd_, JoinPathsForClipboard(paths));
+            if (dbl::fs::CopyTextToClipboard(hwnd_, JoinPathsForClipboard(paths))) {
+                ShowToast(L"已复制文件路径");
+            }
             break;
         case kCmdItemRename:
             if (single) {
@@ -2933,15 +3120,23 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
             break;
         case kCmdItemProperties:
             if (single) {
-                blockingBlur_ = true;
-                dbl::fs::ShowPropertiesDialog(hwnd_, paths[0]);
-                blockingBlur_ = false;
+                bool opened = false;
+                {
+                    ScopedBlurBlock guard(this);
+                    opened = dbl::fs::ShowPropertiesDialog(hwnd_, paths[0]);
+                }
+                if (opened && callbacks_.onItemLaunched) {
+                    callbacks_.onItemLaunched(this);
+                } else if (!opened) {
+                    CheckDeferredDeactivation();
+                }
             }
             break;
         case kCmdItemShowMore:
             showFullShellMenu();
             break;
         default:
+            CheckDeferredDeactivation();
             break;
     }
 }
@@ -2967,6 +3162,8 @@ void BoxWindow::HandleCommonBoxMenuCommand(UINT cmdId) {
                         break;
                     }
                 }
+            } else {
+                ShowToast(L"新建文件夹失败，请检查目录权限");
             }
             break;
         }
@@ -2993,29 +3190,39 @@ void BoxWindow::HandleCommonBoxMenuCommand(UINT cmdId) {
             else if (cmdId == kCmdSortDate) config_.sortField = SortField::DateModified;
             else if (cmdId == kCmdSortSize) config_.sortField = SortField::Size;
             else config_.sortField = SortField::Type;
-            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, IsInSubfolder() ? nullptr : &config_.customOrder);
+            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, &config_.customOrder);
             if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(this);
             Invalidate();
             break;
         case kCmdSortCustom:
-            if (config_.customOrder.empty() && !IsInSubfolder()) {
+            if (config_.customOrder.empty()) {
                 SnapshotCustomOrderFromEntries();
             }
             config_.sortField = SortField::Custom;
-            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, IsInSubfolder() ? nullptr : &config_.customOrder);
+            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, &config_.customOrder);
             if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(this);
             Invalidate();
             break;
         case kCmdSortAsc:
         case kCmdSortDesc:
             config_.sortAscending = (cmdId == kCmdSortAsc);
-            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, IsInSubfolder() ? nullptr : &config_.customOrder);
+            dbl::fs::SortEntries(entries_, config_.sortField, config_.sortAscending, &config_.customOrder);
             if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(this);
             Invalidate();
             break;
-        case kCmdOpenExplorer:
-            dbl::fs::OpenInExplorer(currentDir_, false);
+        case kCmdOpenExplorer: {
+            bool launched = false;
+            {
+                ScopedBlurBlock guard(this);
+                launched = dbl::fs::OpenInExplorer(currentDir_, false);
+            }
+            if (launched && callbacks_.onItemLaunched) {
+                callbacks_.onItemLaunched(this);
+            } else if (!launched) {
+                CheckDeferredDeactivation();
+            }
             break;
+        }
         case kCmdRenameBox:
             StartInlineTitleRename();
             break;
@@ -3031,18 +3238,30 @@ void BoxWindow::HandleCommonBoxMenuCommand(UINT cmdId) {
             break;
         case kCmdChangeFolder: {
             std::wstring picked;
-            blockingBlur_ = true;
-            bool ok = dbl::fs::PickFolderDialog(hwnd_, L"选择映射文件夹", picked);
-            blockingBlur_ = false;
+            bool ok = false;
+            {
+                ScopedBlurBlock guard(this);
+                ok = dbl::fs::PickFolderDialog(hwnd_, L"选择映射文件夹", picked);
+            }
             if (ok && !picked.empty()) {
                 config_.folderPath = dbl::fs::NormalizePath(picked);
                 config_.isManaged = false;
+                config_.customOrder.clear();
+                if (config_.sortField == SortField::Custom) {
+                    config_.sortField = SortField::Name;
+                }
                 currentDir_ = config_.folderPath;
+                selected_.clear();
+                anchorIndex_ = -1;
+                focusedIndex_ = -1;
+                hoveredIndex_ = -1;
+                cutPathsLower_.clear();
                 scrollOffset_ = 0.0f;
                 UpdateDropTargetDir();
                 RefreshDirectory();
                 if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(this);
             }
+            CheckDeferredDeactivation();
             break;
         }
         case kCmdCreateBox:
@@ -3097,11 +3316,15 @@ LRESULT CALLBACK BoxWindow::RenameEditSubclassProc(
 void BoxWindow::StartInlineTitleRename() {
     CancelInlineRename();
     LayoutMetrics lm = ComputeLayout();
-    D2D1_RECT_F r = D2D1::RectF(
-        lm.titleRect.left - 4.0f,
-        6.0f,
-        std::max(lm.titleRect.left + 80.0f, lm.width - 150.0f),
-        lm.headerH - 6.0f);
+    const float left = std::max(8.0f, lm.titleRect.left - 4.0f);
+    float right = lm.width - 10.0f;
+    if (settings_.showHeaderActions && lm.btnViewRect.left > left) {
+        right = lm.btnViewRect.left - 6.0f;
+    } else if (config_.positionLocked && lm.btnLockRect.left > left) {
+        right = lm.btnLockRect.left - 6.0f;
+    }
+    right = std::max(left + 28.0f, right);
+    D2D1_RECT_F r = D2D1::RectF(left, 6.0f, right, lm.headerH - 6.0f);
     renameMode_ = RenameMode::BoxTitle;
     renameItemIndex_ = -1;
     renameOldPath_.clear();
@@ -3141,7 +3364,10 @@ void BoxWindow::StartInlineFileRename(int index) {
 }
 
 void BoxWindow::BeginInlineEdit(const D2D1_RECT_F& dipRect, const std::wstring& initialText, bool selectBaseName) {
-    blockingBlur_ = true;
+    if (!renameHoldingBlur_) {
+        ++blurBlockDepth_;
+        renameHoldingBlur_ = true;
+    }
     renameFinalizing_ = false;
     StopTooltipTimer(true);
 
@@ -3186,7 +3412,10 @@ void BoxWindow::BeginInlineEdit(const D2D1_RECT_F& dipRect, const std::wstring& 
             renameBgBrush_ = nullptr;
         }
         renameMode_ = RenameMode::None;
-        blockingBlur_ = false;
+        if (renameHoldingBlur_) {
+            renameHoldingBlur_ = false;
+            if (blurBlockDepth_ > 0) --blurBlockDepth_;
+        }
         return;
     }
 
@@ -3250,7 +3479,7 @@ void BoxWindow::CommitInlineRename() {
             const std::wstring finalName = dbl::fs::RestoreHiddenShortcutExtension(oldName, newText);
             std::wstring newPath;
             if (dbl::fs::RenameEntry(oldPath, finalName, &newPath)) {
-                if (!IsInSubfolder() && config_.sortField == SortField::Custom) {
+                if (config_.sortField == SortField::Custom) {
                     const std::wstring newName = newPath.empty() ? finalName : dbl::fs::GetFileName(newPath);
                     bool updated = false;
                     for (auto& name : config_.customOrder) {
@@ -3265,6 +3494,8 @@ void BoxWindow::CommitInlineRename() {
                     }
                 }
                 RefreshDirectory();
+            } else {
+                ShowToast(L"重命名失败，名称无效、已存在或文件被占用");
             }
         }
     }
@@ -3298,7 +3529,10 @@ void BoxWindow::DestroyInlineEdit() {
     renameItemIndex_ = -1;
     renameOldPath_.clear();
     renameFinalizing_ = false;
-    blockingBlur_ = false;
+    if (renameHoldingBlur_) {
+        renameHoldingBlur_ = false;
+        if (blurBlockDepth_ > 0) --blurBlockDepth_;
+    }
     if (hadEdit && hwnd_ && IsWindow(hwnd_) && GetActiveWindow() == hwnd_) {
         SetFocus(hwnd_);
     }
@@ -3486,6 +3720,9 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_ENTERSIZEMOVE:
+            if (renameMode_ != RenameMode::None) {
+                CommitInlineRename();
+            }
             StopTooltipTimer(true);
             snapTargets_.clear();
             if (callbacks_.onGetSnapTargets) {
@@ -3591,6 +3828,9 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DPICHANGED: {
+            if (renameMode_ != RenameMode::None) {
+                CommitInlineRename();
+            }
             UINT newDpi = HIWORD(wp);
             if (newDpi > 0) dpi_ = newDpi;
             auto* suggested = reinterpret_cast<RECT*>(lp);
@@ -3611,6 +3851,10 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
             }
             DiscardBitmaps();
+            {
+                const LayoutMetrics lm = ComputeLayout();
+                scrollOffset_ = std::clamp(scrollOffset_, 0.0f, lm.maxScroll);
+            }
             ApplySettings(settings_, true);
             return 0;
         }
@@ -3663,9 +3907,16 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RETURN && renameMode_ == RenameMode::None) {
                 std::vector<int> sel = GetOrderedSelection();
                 if (sel.size() == 1 && sel[0] >= 0 && sel[0] < static_cast<int>(entries_.size())) {
-                    blockingBlur_ = true;
-                    dbl::fs::ShowPropertiesDialog(hwnd_, entries_[sel[0]].fullPath);
-                    blockingBlur_ = false;
+                    bool opened = false;
+                    {
+                        ScopedBlurBlock guard(this);
+                        opened = dbl::fs::ShowPropertiesDialog(hwnd_, entries_[sel[0]].fullPath);
+                    }
+                    if (opened && callbacks_.onItemLaunched) {
+                        callbacks_.onItemLaunched(this);
+                    } else if (!opened) {
+                        CheckDeferredDeactivation();
+                    }
                     return 0;
                 }
             }
@@ -3695,7 +3946,9 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kTimerHeaderTooltipFade);
             KillTimer(hwnd, kTimerIconBatch);
             KillTimer(hwnd, kTimerToastHide);
+            KillTimer(hwnd, kTimerReorderAutoScroll);
             iconBatchPending_ = false;
+            reorderScrollVelocity_ = 0;
             toastText_.clear();
             tooltipVisible_ = false;
             tooltipIndex_ = -1;
@@ -3747,6 +4000,7 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (reorderDragActive_) {
                 reorderDragActive_ = false;
                 reorderInsertIndex_ = -1;
+                StopReorderAutoScroll();
                 Invalidate();
             }
             return 0;

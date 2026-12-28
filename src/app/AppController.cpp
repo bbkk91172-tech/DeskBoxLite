@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/AutoStart.h"
@@ -31,6 +32,8 @@ enum TrayMenuCmd : UINT {
 };
 
 } // namespace
+
+AppController* AppController::s_instance_ = nullptr;
 
 AppController::AppController() = default;
 
@@ -93,8 +96,9 @@ bool AppController::Initialize(HINSTANCE hInstance, const LaunchOptions& options
     trayCb.onTrayContextMenu = [this](POINT pt) { ShowTrayMenu(pt); };
     trayCb.onTimer = [this](UINT_PTR id) { HandleTimer(id); };
     trayCb.onSingleInstanceWake = [this]() {
-        if (!boxesVisible_ || !boxesRaised_) {
-            ShowBoxesAnimated(true);
+        if (!boxesVisible_ || !boxesRaised_ || animDriver_.IsAnimating()) {
+            const bool wantRaise = (settings_.layerMode != LayerMode::DynamicDesktop) || settings_.dynamicZOrder;
+            ShowBoxesAnimated(wantRaise, false, !wantRaise);
         } else {
             RaiseBoxesToForeground();
         }
@@ -110,12 +114,15 @@ bool AppController::Initialize(HINSTANCE hInstance, const LaunchOptions& options
 
     animDriver_.SetHostHwnd(hotkeyTray_.GetHostHwnd());
     desktopDoubleClick_.Initialize(hotkeyTray_.GetHostHwnd(), [this]() {
-        if (settings_.layerMode == LayerMode::QuickReveal &&
-            (!boxesVisible_ || (animDriver_.IsAnimating() && !animDriver_.IsShowing())) &&
-            lastDesktopBlurHideMs_ != 0 &&
-            (GetTickCount64() - lastDesktopBlurHideMs_) <= static_cast<uint64_t>(GetDoubleClickTime()) + 120) {
-            // The first click of this double-click just blur-hid the boxes; keep them hidden.
-            lastDesktopBlurHideMs_ = 0;
+        POINT cur{};
+        GetCursorPos(&cur);
+        const bool isHiddenOrHiding = !boxesVisible_ || (animDriver_.IsAnimating() && !animDriver_.IsShowing());
+        if (settings_.layerMode == LayerMode::QuickReveal && isHiddenOrHiding) {
+            if (ConsumeDesktopDismissForDoubleClick(cur)) {
+                return;
+            }
+            // Preserve Explorer/desktop foreground so double-click tail events don't flash-dismiss.
+            ShowBoxesAnimated(true, false, true);
             return;
         }
         ToggleBoxes(false);
@@ -144,6 +151,24 @@ bool AppController::Initialize(HINSTANCE hInstance, const LaunchOptions& options
         boxesRaised_ = false;
         CleanupAfterBoxesHidden();
     }
+
+    lastVirtualScreenRect_ = RECT{
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    };
+    lastMonitorCount_ = GetSystemMetrics(SM_CMONITORS);
+
+    s_instance_ = this;
+    fgEventHook_ = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        nullptr,
+        &AppController::WinEventProcStatic,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     // 500ms desktop Z-order sync timer for Win+D keeping DynamicDesktop boxes visible
     SetTimer(hotkeyTray_.GetHostHwnd(), kTimerDesktopSync, 500, nullptr);
@@ -176,6 +201,14 @@ int AppController::RunMessageLoop() {
 void AppController::Shutdown() {
     if (shuttingDown_) return;
     shuttingDown_ = true;
+
+    if (fgEventHook_) {
+        UnhookWinEvent(fgEventHook_);
+        fgEventHook_ = nullptr;
+    }
+    if (s_instance_ == this) {
+        s_instance_ = nullptr;
+    }
 
     bool wasAnimating = animDriver_.IsAnimating();
     animDriver_.Cancel();
@@ -285,14 +318,22 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
         SaveAllConfigs();
     };
     cb.onActivated = [this](ui::BoxWindow* win) {
-        ClearExplorerPin();
+        if (raisingBoxes_) return;
+        const bool sameSourceBox = (launchSourceBox_ != nullptr && win == launchSourceBox_);
+        const bool withinLaunchGrace =
+            sameSourceBox && pendingLaunchUntilMs_ != 0 && (GetTickCount64() - launchStartedMs_) < 250;
+        const bool wasPinned = (pinnedBelowHwnd_ != nullptr);
+        if (!withinLaunchGrace) {
+            ClearLaunchPin();
+        }
+        raisedFromTray_ = false;
         if (HWND host = hotkeyTray_.GetHostHwnd()) {
             KillTimer(host, kTimerBlurCheck);
         }
         if (settings_.layerMode == LayerMode::DynamicDesktop) {
             if (settings_.dynamicZOrder) {
-                if (boxesVisible_ && !animDriver_.IsAnimating() && !raisingBoxes_) {
-                    // Always raise all boxes together as a cohesive layer so rapid focus changes
+                if (boxesVisible_ && !animDriver_.IsAnimating()) {
+                    // Raise same-monitor boxes together as a cohesive layer so rapid focus changes
                     // cannot leave an app window sandwiched between sibling boxes.
                     RaiseBoxesAboveWindows(win);
                 } else {
@@ -306,6 +347,22 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
                 }
             }
         } else {
+            // In QuickReveal, if the user clicks back on a box while boxes were temporarily
+            // placed non-topmost below a launched folder/app, raise same-monitor boxes together
+            // (never let Windows default click-activation lift only one box!).
+            if (boxesVisible_ && !animDriver_.IsAnimating() && win && win->GetHwnd() &&
+                (wasPinned || !dbl::win::IsWindowTopMost(win->GetHwnd()) ||
+                 dbl::win::AreWindowsSplitByOtherWindow(
+                     dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), win->GetHwnd())))) {
+                std::vector<HWND> hwnds =
+                    dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), win->GetHwnd());
+                if (!hwnds.empty()) {
+                    raisingBoxes_ = true;
+                    dbl::win::RaiseWindowGroup(hwnds, win->GetHwnd(), true, false);
+                    raisingBoxes_ = false;
+                }
+                SyncSettingsGuestLayer();
+            }
             boxesRaised_ = true;
         }
     };
@@ -324,9 +381,20 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
     cb.onRequestOpenSettings = [this](ui::BoxWindow*) {
         PostMessageW(hotkeyTray_.GetHostHwnd(), WM_APP_BOX_REQUEST, kReqOpenSettings, 0);
     };
-    cb.onFolderLaunchedInExplorer = [this](ui::BoxWindow*) {
-        pinnedBelowExplorerHwnd_ = nullptr;
-        pendingExplorerLaunchUntilMs_ = GetTickCount64() + 1800;
+    cb.onItemLaunched = [this](ui::BoxWindow* win) {
+        if (settings_.layerMode == LayerMode::DynamicDesktop && !settings_.dynamicZOrder) {
+            return;
+        }
+        const uint64_t now = GetTickCount64();
+        pinnedBelowHwnd_ = nullptr;
+        pinnedBelowPid_ = 0;
+        launchSourceBox_ = win;
+        launchPrevFg_ = GetForegroundWindow();
+        launchStartedMs_ = now;
+        pendingLaunchUntilMs_ = now + 2000;
+        if (HWND host = hotkeyTray_.GetHostHwnd()) {
+            SetTimer(host, kTimerBlurCheck, 80, nullptr);
+        }
     };
     cb.onGetSnapTargets = [this](ui::BoxWindow* self) {
         std::vector<dbl::win::SnapTarget> targets;
@@ -595,7 +663,8 @@ std::vector<dbl::win::AnimatedWindow> AppController::BuildAnimatedWindowList() c
 
 bool AppController::IsOurWindow(HWND hwnd) const {
     if (!hwnd) return false;
-    for (HWND cur = hwnd; cur != nullptr; cur = GetWindow(cur, GW_OWNER)) {
+    HWND cur = hwnd;
+    for (int depth = 0; cur != nullptr && depth < 16; ++depth) {
         if (cur == hotkeyTray_.GetHostHwnd()) return true;
         if (settingsWin_ && cur == settingsWin_->GetHwnd()) return true;
         for (const auto& b : boxes_) {
@@ -603,7 +672,9 @@ bool AppController::IsOurWindow(HWND hwnd) const {
                 return true;
             }
         }
-        break; // Only need owner chain of top-level hwnd
+        HWND owner = GetWindow(cur, GW_OWNER);
+        if (!owner || owner == cur) break;
+        cur = owner;
     }
     // Also walk parent chain for owned dialogs (GWLP_HWNDPARENT on child dialogs)
     HWND parentOwner = GetParent(hwnd);
@@ -617,17 +688,146 @@ bool AppController::IsOurWindow(HWND hwnd) const {
     return false;
 }
 
-bool AppController::IsDesktopOrTaskbarWindow(HWND hwnd) const {
-    if (!hwnd) return false;
+bool AppController::IsDesktopBackgroundWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, 128) <= 0) return false;
-    return _wcsicmp(cls, L"Progman") == 0 ||
-           _wcsicmp(cls, L"WorkerW") == 0 ||
-           _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+    if (_wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"SHELLDLL_DefView") == 0) {
+        return true;
+    }
+    if (_wcsicmp(cls, L"SysListView32") == 0) {
+        HWND parent = GetParent(hwnd);
+        if (parent) {
+            wchar_t pCls[128]{};
+            if (GetClassNameW(parent, pCls, 128) > 0 &&
+                _wcsicmp(pCls, L"SHELLDLL_DefView") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AppController::IsTaskbarOnlyWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, 128) <= 0) return false;
+    return _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
            _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
            _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0;
+}
+
+bool AppController::IsDesktopOrTaskbarWindow(HWND hwnd) const {
+    return IsDesktopBackgroundWindow(hwnd) || IsTaskbarOnlyWindow(hwnd);
+}
+
+void AppController::RecordDesktopDismiss() {
+    lastDesktopBlurHideMs_ = GetTickCount64();
+    GetCursorPos(&lastDesktopBlurHidePt_);
+    hasLastDesktopBlurHide_ = true;
+}
+
+bool AppController::ConsumeDesktopDismissForDoubleClick(POINT pt) {
+    if (!hasLastDesktopBlurHide_) {
+        return false;
+    }
+    const uint64_t now = GetTickCount64();
+    const uint64_t maxAge = static_cast<uint64_t>(GetDoubleClickTime()) + 120;
+    const bool withinTime = (now - lastDesktopBlurHideMs_) <= maxAge;
+    const int tolX = std::max(8, GetSystemMetrics(SM_CXDOUBLECLK));
+    const int tolY = std::max(8, GetSystemMetrics(SM_CYDOUBLECLK));
+    const bool withinRect =
+        std::abs(pt.x - lastDesktopBlurHidePt_.x) <= tolX &&
+        std::abs(pt.y - lastDesktopBlurHidePt_.y) <= tolY;
+    hasLastDesktopBlurHide_ = false;
+    lastDesktopBlurHideMs_ = 0;
+    return withinTime && withinRect;
+}
+
+void AppController::SyncSettingsGuestLayer() {
+    if (!settingsWin_ || !settingsWin_->IsOpen()) {
+        settingsRaisedGuest_ = false;
+        return;
+    }
+    HWND settingsHwnd = settingsWin_->GetHwnd();
+    if (settings_.layerMode == LayerMode::QuickReveal && boxesVisible_) {
+        dbl::win::PlaceWindowAboveGroup(settingsHwnd, CollectBoxHwnds(), true);
+        settingsRaisedGuest_ = true;
+    } else if (settingsRaisedGuest_) {
+        ReleaseSettingsGuestLayer();
+    }
+}
+
+void AppController::ReleaseSettingsGuestLayer() {
+    if (settingsRaisedGuest_ && settingsWin_ && settingsWin_->IsOpen()) {
+        dbl::win::EnsureTopMostBelowTaskbar(settingsWin_->GetHwnd(), false);
+    }
+    settingsRaisedGuest_ = false;
+}
+
+void AppController::ClampBoxesToDisplay() {
+    bool changed = false;
+    for (auto& b : boxes_) {
+        if (!b || !b->GetHwnd()) continue;
+        BoxConfig& cfg = b->GetMutableConfig();
+        RECT rc{cfg.x, cfg.y, cfg.x + cfg.width, cfg.y + cfg.height};
+        RECT clamped = dbl::win::ClampRectToWorkArea(rc);
+        if (clamped.left != rc.left || clamped.top != rc.top ||
+            clamped.right != rc.right || clamped.bottom != rc.bottom) {
+            cfg.x = clamped.left;
+            cfg.y = clamped.top;
+            cfg.width = clamped.right - clamped.left;
+            cfg.height = clamped.bottom - clamped.top;
+            SetWindowPos(b->GetHwnd(), nullptr,
+                         cfg.x, cfg.y, cfg.width, cfg.height,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            changed = true;
+        }
+    }
+    if (changed) {
+        SaveAllConfigs();
+    }
+}
+
+void AppController::WinEventProcStatic(
+    HWINEVENTHOOK /*hook*/,
+    DWORD event,
+    HWND hwnd,
+    LONG idObject,
+    LONG /*idChild*/,
+    DWORD /*dwEventThread*/,
+    DWORD /*dwmsEventTime*/) {
+    if (event != EVENT_SYSTEM_FOREGROUND || idObject != OBJID_WINDOW) return;
+    if (s_instance_ && !s_instance_->shuttingDown_) {
+        s_instance_->OnForegroundChanged(hwnd);
+    }
+}
+
+void AppController::OnForegroundChanged(HWND fg) {
+    if (shuttingDown_ || !boxesVisible_ || animDriver_.IsAnimating() || AnyBoxBlockingBlur() || trayMenuActive_) {
+        return;
+    }
+    const bool fgIsSettings = settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
+    if (pinnedBelowHwnd_ != nullptr) {
+        if (!IsSameLaunchedWindow(fg, fgIsSettings)) {
+            ClearLaunchPin();
+            PerformBlurCheck();
+        } else {
+            PlaceBoxesDirectlyBelow(fg);
+        }
+        return;
+    }
+    if (pendingLaunchUntilMs_ != 0 && GetTickCount64() < pendingLaunchUntilMs_) {
+        PerformBlurCheck();
+        return;
+    }
+    if (boxesRaised_ || settings_.layerMode == LayerMode::QuickReveal) {
+        ScheduleBlurCheck();
+    }
 }
 
 bool AppController::IsForegroundLocal(HWND fg) const {
@@ -668,21 +868,51 @@ bool AppController::IsExplorerFolderWindow(HWND hwnd) {
     return _wcsicmp(cls, L"CabinetWClass") == 0 || _wcsicmp(cls, L"ExploreWClass") == 0;
 }
 
-void AppController::ClearExplorerPin() {
-    pendingExplorerLaunchUntilMs_ = 0;
-    pinnedBelowExplorerHwnd_ = nullptr;
+void AppController::ClearLaunchPin() {
+    pendingLaunchUntilMs_ = 0;
+    launchStartedMs_ = 0;
+    launchSourceBox_ = nullptr;
+    launchPrevFg_ = nullptr;
+    pinnedBelowHwnd_ = nullptr;
+    pinnedBelowPid_ = 0;
+}
+
+bool AppController::IsSameLaunchedWindow(HWND fg, bool fgIsSettings) const {
+    if (!fg || !IsWindow(fg) || fgIsSettings || IsDesktopOrTaskbarWindow(fg)) {
+        return false;
+    }
+    if (fg == pinnedBelowHwnd_) {
+        return true;
+    }
+    if (pinnedBelowPid_ != 0) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid == pinnedBelowPid_) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void AppController::PlaceBoxesDirectlyBelow(HWND anchorHwnd) {
-    std::vector<HWND> hwnds = CollectBoxHwnds();
+    if (settings_.layerMode == LayerMode::DynamicDesktop && !settings_.dynamicZOrder) {
+        return;
+    }
+    std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), anchorHwnd);
     if (hwnds.empty() || !anchorHwnd || !IsWindow(anchorHwnd)) return;
     raisingBoxes_ = true;
     dbl::win::PlaceWindowGroupBelow(hwnds, anchorHwnd);
+    if (!dbl::win::AreWindowsBelowAnchor(hwnds, anchorHwnd) ||
+        dbl::win::AreWindowsSplitByOtherWindow(hwnds)) {
+        dbl::win::PlaceWindowGroupBelow(hwnds, anchorHwnd);
+    }
     raisingBoxes_ = false;
+    boxesRaised_ = false;
 }
 
-void AppController::RaiseBoxesToForeground() {
-    ClearExplorerPin();
+void AppController::RaiseBoxesToForeground(bool fromTray) {
+    ClearLaunchPin();
+    raisedFromTray_ = fromTray;
     if (HWND host = hotkeyTray_.GetHostHwnd()) {
         KillTimer(host, kTimerBlurCheck);
     }
@@ -693,21 +923,29 @@ void AppController::RaiseBoxesToForeground() {
     dbl::win::RaiseWindowGroup(hwnds, hwnds[0], useTopmost, true);
     raisingBoxes_ = false;
     boxesRaised_ = true;
+    SyncSettingsGuestLayer();
 }
 
 void AppController::RaiseBoxesAboveWindows(ui::BoxWindow* activeBox) {
-    // Raise all boxes as a single contiguous non-topmost group with the clicked box first so
-    // boxes sit strictly above normal software windows and strictly below pinned/auto-hidden taskbars.
-    std::vector<HWND> hwnds = CollectBoxHwnds();
+    // Raise same-monitor boxes as a single contiguous non-topmost group with the clicked box
+    // first so boxes sit strictly above normal software windows and below taskbars without
+    // disturbing unrelated monitors.
+    std::vector<HWND> allHwnds = CollectBoxHwnds();
+    if (allHwnds.empty()) return;
+    HWND activeHwnd = activeBox ? activeBox->GetHwnd() : allHwnds[0];
+    std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(allHwnds, activeHwnd);
     if (hwnds.empty()) return;
-    HWND activeHwnd = activeBox ? activeBox->GetHwnd() : hwnds[0];
     raisingBoxes_ = true;
     dbl::win::RaiseWindowGroup(hwnds, activeHwnd, false, false);
     raisingBoxes_ = false;
     boxesRaised_ = true;
 }
 
-void AppController::ShowBoxesAnimated(bool raiseTopmost) {
+void AppController::ShowBoxesAnimated(bool raiseTopmost, bool fromTray, bool preserveSourceForeground) {
+    previewActive_ = false;
+    ++previewGen_;
+    ClearLaunchPin();
+    raisedFromTray_ = fromTray;
     if (HWND host = hotkeyTray_.GetHostHwnd()) {
         KillTimer(host, kTimerBlurCheck);
     }
@@ -731,13 +969,14 @@ void AppController::ShowBoxesAnimated(bool raiseTopmost) {
     boxesVisible_ = true;
     boxesRaised_ = raiseTopmost;
 
+    const bool activatePrimary = !preserveSourceForeground;
     animDriver_.StartBatch(
         list,
         true,
         settings_.animEffect,
         settings_.slideDirection,
         settings_.animSpeed,
-        [this, raiseTopmost, useTopmost](bool finishedShowing) {
+        [this, raiseTopmost, useTopmost, activatePrimary](bool finishedShowing) {
             if (finishedShowing) {
                 boxesVisible_ = true;
                 boxesRaised_ = raiseTopmost;
@@ -745,11 +984,13 @@ void AppController::ShowBoxesAnimated(bool raiseTopmost) {
                     std::vector<HWND> hwnds = CollectBoxHwnds();
                     if (!hwnds.empty()) {
                         raisingBoxes_ = true;
-                        dbl::win::RaiseWindowGroup(hwnds, hwnds[0], useTopmost, true);
+                        dbl::win::RaiseWindowGroup(hwnds, hwnds[0], useTopmost, activatePrimary);
                         raisingBoxes_ = false;
                     }
+                    SyncSettingsGuestLayer();
                 } else {
                     ReattachBoxesToDesktop();
+                    ReleaseSettingsGuestLayer();
                 }
             }
         });
@@ -760,14 +1001,19 @@ void AppController::ShowBoxesAnimated(bool raiseTopmost) {
         std::vector<HWND> hwnds = CollectBoxHwnds();
         if (!hwnds.empty()) {
             raisingBoxes_ = true;
-            dbl::win::RaiseWindowGroup(hwnds, hwnds[0], useTopmost, true);
+            dbl::win::RaiseWindowGroup(hwnds, hwnds[0], useTopmost, activatePrimary);
             raisingBoxes_ = false;
         }
+        SyncSettingsGuestLayer();
     }
 }
 
 void AppController::HideBoxesAnimated() {
-    ClearExplorerPin();
+    previewActive_ = false;
+    ++previewGen_;
+    ClearLaunchPin();
+    raisedFromTray_ = false;
+    ReleaseSettingsGuestLayer();
     auto list = BuildAnimatedWindowList();
     if (list.empty()) {
         boxesVisible_ = false;
@@ -792,6 +1038,8 @@ void AppController::HideBoxesAnimated() {
             if (!finishedShowing) {
                 boxesVisible_ = false;
                 boxesRaised_ = false;
+                raisedFromTray_ = false;
+                ReleaseSettingsGuestLayer();
                 CleanupAfterBoxesHidden();
             }
         });
@@ -801,6 +1049,14 @@ void AppController::ToggleBoxes(bool fromTrayClick) {
     if (boxes_.empty()) {
         EnsureDefaultBoxIfNeeded();
         SpawnAllBoxes(false);
+    }
+
+    // If boxes are temporarily pinned underneath a launched window, hotkey/tray always raises
+    // them back to the front instead of silently hiding them behind the window.
+    if (pinnedBelowHwnd_ != nullptr && boxesVisible_) {
+        ClearLaunchPin();
+        RaiseBoxesToForeground(fromTrayClick);
+        return;
     }
 
     if (settings_.layerMode == LayerMode::QuickReveal) {
@@ -815,27 +1071,29 @@ void AppController::ToggleBoxes(bool fromTrayClick) {
             if (animDriver_.IsShowing()) {
                 HideBoxesAnimated();
             } else {
-                ShowBoxesAnimated(true);
+                ShowBoxesAnimated(true, fromTrayClick, false);
             }
         } else if (boxesVisible_) {
             HideBoxesAnimated();
         } else {
-            ShowBoxesAnimated(true);
+            ShowBoxesAnimated(true, fromTrayClick, false);
         }
     } else {
         // DynamicDesktop mode
+        const bool wantRaise = settings_.dynamicZOrder;
         if (!boxesVisible_ || (animDriver_.IsAnimating() && !animDriver_.IsShowing())) {
-            ShowBoxesAnimated(true);
+            ShowBoxesAnimated(wantRaise, fromTrayClick, !wantRaise);
         } else if (animDriver_.IsAnimating() && animDriver_.IsShowing()) {
+            HideBoxesAnimated();
+        } else if (!settings_.dynamicZOrder) {
             HideBoxesAnimated();
         } else {
             HWND fg = GetForegroundWindow();
-            bool shouldHide = fromTrayClick || boxesRaised_ || IsForegroundLocal(fg);
+            bool shouldHide = boxesRaised_ || IsForegroundLocal(fg);
             if (shouldHide) {
                 HideBoxesAnimated();
             } else {
-                RaiseBoxesToForeground();
-                boxesRaised_ = true;
+                RaiseBoxesToForeground(fromTrayClick);
             }
         }
     }
@@ -852,10 +1110,9 @@ void AppController::PerformBlurCheck() {
         KillTimer(host, kTimerBlurCheck);
     }
     if (animDriver_.IsAnimating()) return;
-    if (AnyBoxBlockingBlur()) return;
+    if (AnyBoxBlockingBlur() || trayMenuActive_) return;
     if (trayRightClickGuardUntilMs_ != 0) {
-        if (GetTickCount64() < trayRightClickGuardUntilMs_ &&
-            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+        if (GetTickCount64() < trayRightClickGuardUntilMs_) {
             return;
         }
         trayRightClickGuardUntilMs_ = 0;
@@ -863,33 +1120,48 @@ void AppController::PerformBlurCheck() {
 
     HWND fg = GetForegroundWindow();
     const bool fgIsSettings = settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
-    if (IsOurWindow(fg) && !fgIsSettings) return;
+    if (IsOurWindow(fg) && !fgIsSettings) {
+        if (pendingLaunchUntilMs_ != 0 && GetTickCount64() < pendingLaunchUntilMs_) {
+            if (HWND host = hotkeyTray_.GetHostHwnd()) {
+                SetTimer(host, kTimerBlurCheck, 80, nullptr);
+            }
+        }
+        return;
+    }
 
     const uint64_t now = GetTickCount64();
-    if (pendingExplorerLaunchUntilMs_ != 0) {
-        if (now < pendingExplorerLaunchUntilMs_) {
-            if (IsExplorerFolderWindow(fg)) {
-                pendingExplorerLaunchUntilMs_ = 0;
-                pinnedBelowExplorerHwnd_ = fg;
+    if (pendingLaunchUntilMs_ != 0) {
+        if (now < pendingLaunchUntilMs_) {
+            if (fg && fg != launchPrevFg_ && IsWindowVisible(fg) &&
+                !fgIsSettings && !IsDesktopOrTaskbarWindow(fg)) {
+                pendingLaunchUntilMs_ = 0;
+                launchSourceBox_ = nullptr;
+                launchPrevFg_ = nullptr;
+                pinnedBelowHwnd_ = fg;
+                GetWindowThreadProcessId(fg, &pinnedBelowPid_);
                 if (boxesVisible_) {
                     PlaceBoxesDirectlyBelow(fg);
                 }
                 return;
             }
-            if (fg == nullptr) {
-                return;
+            if (HWND host = hotkeyTray_.GetHostHwnd()) {
+                SetTimer(host, kTimerBlurCheck, 80, nullptr);
             }
+            return;
         }
-        pendingExplorerLaunchUntilMs_ = 0;
+        ClearLaunchPin();
     }
 
-    if (pinnedBelowExplorerHwnd_ != nullptr) {
-        if (boxesVisible_ && IsWindow(pinnedBelowExplorerHwnd_) && IsExplorerFolderWindow(fg)) {
-            pinnedBelowExplorerHwnd_ = fg;
+    if (pinnedBelowHwnd_ != nullptr) {
+        if (boxesVisible_ && IsSameLaunchedWindow(fg, fgIsSettings)) {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(fg, &fgPid);
+            pinnedBelowHwnd_ = fg;
+            pinnedBelowPid_ = fgPid;
             PlaceBoxesDirectlyBelow(fg);
             return;
         }
-        pinnedBelowExplorerHwnd_ = nullptr;
+        ClearLaunchPin();
     }
 
     if (settings_.layerMode == LayerMode::DynamicDesktop) {
@@ -897,23 +1169,45 @@ void AppController::PerformBlurCheck() {
             boxesRaised_ = false;
             ReattachBoxesToDesktop(true);
             if (settings_.performanceMode != PerformanceMode::BestExperience) {
-                iconCache_.TrimThumbnails();
                 ScheduleIdleTrim();
             }
         }
     } else {
         if (fgIsSettings) return;
-        if (boxesVisible_) {
-            if (IsDesktopOrTaskbarWindow(fg)) {
-                lastTaskbarBlurHideMs_ = GetTickCount64();
-                wchar_t cls[64]{};
-                if (fg && GetClassNameW(fg, cls, 64) > 0 &&
-                    (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0)) {
-                    lastDesktopBlurHideMs_ = lastTaskbarBlurHideMs_;
+        if (!boxesVisible_) return;
+
+        // Keep QuickReveal open while an external mouse button is held (e.g. dragging files in).
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+            if (HWND host = hotkeyTray_.GetHostHwnd()) {
+                SetTimer(host, kTimerBlurCheck, 80, nullptr);
+            }
+            return;
+        }
+
+        // If cursor just landed inside a visible box on button release (drop completed), keep open.
+        POINT cur{};
+        if (GetCursorPos(&cur)) {
+            for (const auto& b : boxes_) {
+                if (b && b->GetHwnd() && IsWindowVisible(b->GetHwnd())) {
+                    RECT rc{};
+                    if (GetWindowRect(b->GetHwnd(), &rc) && PtInRect(&rc, cur)) {
+                        return;
+                    }
                 }
             }
-            HideBoxesAnimated();
         }
+
+        if (IsTaskbarOnlyWindow(fg)) {
+            if (raisedFromTray_) {
+                // Tray-initiated QuickReveal stays open when focus rests on/returns to taskbar.
+                return;
+            }
+            lastTaskbarBlurHideMs_ = GetTickCount64();
+        } else if (IsDesktopBackgroundWindow(fg)) {
+            RecordDesktopDismiss();
+        }
+        HideBoxesAnimated();
     }
 }
 
@@ -928,29 +1222,60 @@ void AppController::HandleTimer(UINT_PTR timerId) {
     }
 
     if (timerId == kTimerDesktopSync) {
+        // Detect display topology / resolution changes cleanly without modifying HotkeyTray.
+        if (!animDriver_.IsAnimating()) {
+            const RECT curVirtual{
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            };
+            const int curMonitors = GetSystemMetrics(SM_CMONITORS);
+            if (curMonitors != lastMonitorCount_ ||
+                curVirtual.left != lastVirtualScreenRect_.left ||
+                curVirtual.top != lastVirtualScreenRect_.top ||
+                curVirtual.right != lastVirtualScreenRect_.right ||
+                curVirtual.bottom != lastVirtualScreenRect_.bottom) {
+                lastVirtualScreenRect_ = curVirtual;
+                lastMonitorCount_ = curMonitors;
+                ClampBoxesToDisplay();
+            }
+        }
+
         if (boxesVisible_ && !animDriver_.IsAnimating()) {
             const uint64_t now = GetTickCount64();
-            if (pendingExplorerLaunchUntilMs_ != 0) {
-                if (now < pendingExplorerLaunchUntilMs_) {
+            if (pendingLaunchUntilMs_ != 0) {
+                if (now < pendingLaunchUntilMs_) {
                     HWND fg = GetForegroundWindow();
-                    if (IsExplorerFolderWindow(fg)) {
-                        pendingExplorerLaunchUntilMs_ = 0;
-                        pinnedBelowExplorerHwnd_ = fg;
+                    const bool fgIsSettings =
+                        settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
+                    if (fg && fg != launchPrevFg_ && IsWindowVisible(fg) &&
+                        !IsOurWindow(fg) && !fgIsSettings && !IsDesktopOrTaskbarWindow(fg)) {
+                        pendingLaunchUntilMs_ = 0;
+                        launchSourceBox_ = nullptr;
+                        launchPrevFg_ = nullptr;
+                        pinnedBelowHwnd_ = fg;
+                        GetWindowThreadProcessId(fg, &pinnedBelowPid_);
                         PlaceBoxesDirectlyBelow(fg);
-                        return;
                     }
-                    if (IsOurWindow(fg) || fg == nullptr) {
-                        return;
-                    }
+                    return;
                 }
-                pendingExplorerLaunchUntilMs_ = 0;
+                ClearLaunchPin();
             }
 
-            if (pinnedBelowExplorerHwnd_ != nullptr) {
+            if (pinnedBelowHwnd_ != nullptr) {
                 HWND fg = GetForegroundWindow();
-                if (IsWindow(pinnedBelowExplorerHwnd_) && IsExplorerFolderWindow(fg)) {
-                    pinnedBelowExplorerHwnd_ = fg;
-                    std::vector<HWND> hwnds = CollectBoxHwnds();
+                const bool fgIsSettings =
+                    settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
+                if (IsOurWindow(fg) && !fgIsSettings) {
+                    return;
+                }
+                if (IsSameLaunchedWindow(fg, fgIsSettings)) {
+                    DWORD fgPid = 0;
+                    GetWindowThreadProcessId(fg, &fgPid);
+                    pinnedBelowHwnd_ = fg;
+                    pinnedBelowPid_ = fgPid;
+                    std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), fg);
                     if (!hwnds.empty() &&
                         (dbl::win::AreWindowsSplitByOtherWindow(hwnds) ||
                          !dbl::win::AreWindowsBelowAnchor(hwnds, fg))) {
@@ -958,11 +1283,8 @@ void AppController::HandleTimer(UINT_PTR timerId) {
                     }
                     return;
                 }
-                if (IsOurWindow(fg) && !(settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd())) {
-                    return;
-                }
-                pinnedBelowExplorerHwnd_ = nullptr;
-                ScheduleBlurCheck();
+                ClearLaunchPin();
+                PerformBlurCheck();
                 return;
             }
 
@@ -976,33 +1298,31 @@ void AppController::HandleTimer(UINT_PTR timerId) {
                     if (!resting.empty()) {
                         dbl::win::SyncShowDesktopZOrder(resting);
                     }
-                } else if (settings_.dynamicZOrder && !AnyBoxBlockingBlur()) {
-                    const bool holdingRightOnTray =
+                } else if ((settings_.dynamicZOrder || boxesRaised_) && !AnyBoxBlockingBlur() && !trayMenuActive_) {
+                    const bool holdingTrayGuard =
                         trayRightClickGuardUntilMs_ != 0 &&
-                        GetTickCount64() < trayRightClickGuardUntilMs_ &&
-                        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                    if (!holdingRightOnTray) {
+                        GetTickCount64() < trayRightClickGuardUntilMs_;
+                    if (!holdingTrayGuard) {
                         HWND fg = GetForegroundWindow();
                         const bool fgIsSettings =
                             settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
                         if (fgIsSettings || (!IsOurWindow(fg) && !IsDesktopOrTaskbarWindow(fg))) {
                             boxesRaised_ = false;
                             ReattachBoxesToDesktop(true);
-                            if (settings_.performanceMode != PerformanceMode::BestExperience) {
-                                iconCache_.TrimThumbnails();
-                            }
                         } else if (!fgIsSettings && IsOurWindow(fg)) {
-                            std::vector<HWND> visibleBoxes;
                             ui::BoxWindow* fgBox = nullptr;
-                            visibleBoxes.reserve(boxes_.size());
                             for (const auto& b : boxes_) {
-                                if (b && b->GetHwnd()) {
-                                    visibleBoxes.push_back(b->GetHwnd());
-                                    if (b->GetHwnd() == fg) fgBox = b.get();
+                                if (b && b->GetHwnd() == fg) {
+                                    fgBox = b.get();
+                                    break;
                                 }
                             }
-                            if (dbl::win::AreWindowsSplitByOtherWindow(visibleBoxes)) {
-                                RaiseBoxesAboveWindows(fgBox);
+                            if (fgBox) {
+                                std::vector<HWND> monBoxes =
+                                    dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), fgBox->GetHwnd());
+                                if (dbl::win::AreWindowsSplitByOtherWindow(monBoxes)) {
+                                    RaiseBoxesAboveWindows(fgBox);
+                                }
                             }
                         }
                     }
@@ -1017,6 +1337,9 @@ void AppController::HandleTimer(UINT_PTR timerId) {
                     if (b && b->GetHwnd()) {
                         dbl::win::EnsureWindowBelowTaskbar(b->GetHwnd());
                     }
+                }
+                if (settingsRaisedGuest_) {
+                    SyncSettingsGuestLayer();
                 }
             }
         }
@@ -1108,7 +1431,14 @@ void AppController::ShowTrayMenu(POINT screenPt) {
         dbl::win::ApplyWindowTheme(host, ResolveIsDark(settings_.themeMode));
     }
 
-    const std::wstring toggleLabel = boxesVisible_ ? L"隐藏收纳盒" : L"显示收纳盒";
+    const bool canRaiseInDesktop =
+        (settings_.layerMode == LayerMode::DynamicDesktop &&
+         settings_.dynamicZOrder &&
+         boxesVisible_ &&
+         !boxesRaised_);
+    const std::wstring toggleLabel = !boxesVisible_
+        ? L"显示收纳盒"
+        : (canRaiseInDesktop ? L"置顶显示收纳盒" : L"隐藏收纳盒");
     const std::wstring hotkeyHint = (settings_.hotkey.vk != 0) ? FormatHotkeyText(settings_.hotkey) : L"";
     bool allLocked = !boxes_.empty();
     for (const auto& b : boxes_) {
@@ -1121,7 +1451,8 @@ void AppController::ShowTrayMenu(POINT screenPt) {
 
     std::vector<ui::FluentMenuItem> items{
         ui::FluentMenuItem::Action(kTrayToggle, toggleLabel,
-                                   boxesVisible_ ? L"\uED1A" : L"\uE8F0", hotkeyHint, true, true),
+                                   !boxesVisible_ ? L"\uE8F0" : (canRaiseInDesktop ? L"\uE8A7" : L"\uED1A"),
+                                   hotkeyHint, true, true),
         ui::FluentMenuItem::Check(kTrayLockAll, L"锁定所有收纳盒位置", allLocked,
                                   allLocked ? L"\uE72E" : L"\uE785", !boxes_.empty()),
         ui::FluentMenuItem::Separator(),
@@ -1148,9 +1479,12 @@ void AppController::ShowTrayMenu(POINT screenPt) {
     opts.opacity = settings_.backgroundOpacity;
     opts.alignBottom = true;
 
+    trayMenuActive_ = true;
     ++externalModalDepth_;
     UINT cmd = ui::ShowFluentPopupMenu(hotkeyTray_.GetHostHwnd(), &sharedD2D_, items, screenPt, opts);
     externalModalDepth_ = std::max(0, externalModalDepth_ - 1);
+    trayMenuActive_ = false;
+    trayRightClickGuardUntilMs_ = 0;
 
     switch (cmd) {
         case kTrayToggle:
@@ -1176,17 +1510,41 @@ void AppController::ShowTrayMenu(POINT screenPt) {
             break;
         case kTrayModeDesktop:
             settings_.layerMode = LayerMode::DynamicDesktop;
+            ClearLaunchPin();
             boxesVisible_ = true;
             boxesRaised_ = false;
             for (auto& b : boxes_) {
                 if (b && b->GetHwnd()) ShowWindow(b->GetHwnd(), SW_SHOWNOACTIVATE);
             }
             ReattachBoxesToDesktop(true);
+            ReleaseSettingsGuestLayer();
             if (settingsWin_) settingsWin_->SyncSettings(settings_);
             SaveAllConfigs();
             break;
         case kTrayModeQuick:
             settings_.layerMode = LayerMode::QuickReveal;
+            ClearLaunchPin();
+            if (settingsWin_ && settingsWin_->IsOpen()) {
+                if (boxesVisible_) {
+                    std::vector<HWND> hwnds = CollectBoxHwnds();
+                    if (!hwnds.empty()) {
+                        raisingBoxes_ = true;
+                        dbl::win::RaiseWindowGroup(hwnds, hwnds[0], true, false);
+                        raisingBoxes_ = false;
+                    }
+                    boxesRaised_ = true;
+                    SyncSettingsGuestLayer();
+                }
+            } else if (boxesVisible_) {
+                HideBoxesAnimated();
+            } else {
+                for (auto& b : boxes_) {
+                    if (b && b->GetHwnd() && GetWindowLongPtrW(b->GetHwnd(), GWLP_HWNDPARENT) != 0) {
+                        SetWindowLongPtrW(b->GetHwnd(), GWLP_HWNDPARENT, 0);
+                    }
+                }
+                boxesRaised_ = false;
+            }
             if (settingsWin_) settingsWin_->SyncSettings(settings_);
             SaveAllConfigs();
             break;
@@ -1227,8 +1585,11 @@ void AppController::ShowTrayMenu(POINT screenPt) {
             HWND fg = GetForegroundWindow();
             const bool fgIsSettings =
                 settingsWin_ && settingsWin_->IsOpen() && fg == settingsWin_->GetHwnd();
-            if ((settings_.layerMode == LayerMode::DynamicDesktop && fgIsSettings) ||
-                (!IsOurWindow(fg) && !IsDesktopOrTaskbarWindow(fg))) {
+            if (settings_.layerMode == LayerMode::QuickReveal) {
+                if (!fgIsSettings && !IsOurWindow(fg)) {
+                    ScheduleBlurCheck();
+                }
+            } else if (fgIsSettings || (!IsOurWindow(fg) && !IsDesktopOrTaskbarWindow(fg))) {
                 ScheduleBlurCheck();
             }
             break;
@@ -1252,8 +1613,10 @@ void AppController::HandleCreateManagedBox() {
     }
     EnsureDirectoryRecursive(folder);
 
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    POINT cur{};
+    GetCursorPos(&cur);
+    RECT curRc{cur.x, cur.y, cur.x + 1, cur.y + 1};
+    RECT work = dbl::win::GetMonitorWorkAreaForRect(curRc);
     int offset = (static_cast<int>(boxes_.size()) % 6) * 28;
 
     BoxConfig cfg{};
@@ -1271,11 +1634,11 @@ void AppController::HandleCreateManagedBox() {
         const bool useTopmost = (settings_.layerMode == LayerMode::QuickReveal);
         boxesVisible_ = true;
         boxesRaised_ = true;
-        dbl::win::DetachAndRaise(win->GetHwnd(), useTopmost);
-        SetForegroundWindow(win->GetHwnd());
-        if (useTopmost) {
-            dbl::win::EnsureWindowBelowTaskbar(win->GetHwnd());
-        }
+        std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), win->GetHwnd());
+        raisingBoxes_ = true;
+        dbl::win::RaiseWindowGroup(hwnds, win->GetHwnd(), useTopmost, true);
+        raisingBoxes_ = false;
+        SyncSettingsGuestLayer();
         SaveAllConfigs();
         win->StartInlineTitleRename();
     }
@@ -1283,9 +1646,22 @@ void AppController::HandleCreateManagedBox() {
 
 void AppController::HandleMapExistingFolder() {
     std::wstring picked;
+    HWND ownerHwnd = hotkeyTray_.GetHostHwnd();
+    if (settingsWin_ && settingsWin_->IsOpen()) {
+        ownerHwnd = settingsWin_->GetHwnd();
+    } else {
+        for (const auto& b : boxes_) {
+            if (b && b->GetHwnd() && IsWindowVisible(b->GetHwnd())) {
+                ownerHwnd = b->GetHwnd();
+                break;
+            }
+        }
+    }
+    ++externalModalDepth_;
     for (auto& b : boxes_) if (b) b->SetBlurBlocked(true);
-    bool ok = dbl::fs::PickFolderDialog(hotkeyTray_.GetHostHwnd(), L"选择要映射到收纳盒的本地文件夹", picked);
+    bool ok = dbl::fs::PickFolderDialog(ownerHwnd, L"选择要映射到收纳盒的本地文件夹", picked);
     for (auto& b : boxes_) if (b) b->SetBlurBlocked(false);
+    externalModalDepth_ = std::max(0, externalModalDepth_ - 1);
 
     if (!ok || picked.empty()) return;
 
@@ -1293,8 +1669,10 @@ void AppController::HandleMapExistingFolder() {
     std::wstring title = dbl::fs::GetFileName(norm);
     if (title.empty()) title = norm;
 
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    POINT cur{};
+    GetCursorPos(&cur);
+    RECT curRc{cur.x, cur.y, cur.x + 1, cur.y + 1};
+    RECT work = dbl::win::GetMonitorWorkAreaForRect(curRc);
     int offset = (static_cast<int>(boxes_.size()) % 6) * 28;
 
     BoxConfig cfg{};
@@ -1312,11 +1690,11 @@ void AppController::HandleMapExistingFolder() {
         const bool useTopmost = (settings_.layerMode == LayerMode::QuickReveal);
         boxesVisible_ = true;
         boxesRaised_ = true;
-        dbl::win::DetachAndRaise(win->GetHwnd(), useTopmost);
-        SetForegroundWindow(win->GetHwnd());
-        if (useTopmost) {
-            dbl::win::EnsureWindowBelowTaskbar(win->GetHwnd());
-        }
+        std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), win->GetHwnd());
+        raisingBoxes_ = true;
+        dbl::win::RaiseWindowGroup(hwnds, win->GetHwnd(), useTopmost, true);
+        raisingBoxes_ = false;
+        SyncSettingsGuestLayer();
         SaveAllConfigs();
     }
 }
@@ -1341,6 +1719,9 @@ void AppController::HandleDeleteBox(ui::BoxWindow* target) {
     auto freshIt = std::find_if(boxes_.begin(), boxes_.end(),
         [&targetId](const std::unique_ptr<ui::BoxWindow>& p) { return p && p->GetConfig().id == targetId; });
     if (freshIt != boxes_.end()) {
+        if (launchSourceBox_ == freshIt->get()) {
+            ClearLaunchPin();
+        }
         (*freshIt)->Destroy();
         boxes_.erase(freshIt);
         SaveAllConfigs();
@@ -1355,6 +1736,7 @@ void AppController::HandleOpenSettings() {
     }
 
     if (settingsWin_ && settingsWin_->IsOpen()) {
+        SyncSettingsGuestLayer();
         settingsWin_->BringToFront();
         return;
     }
@@ -1385,6 +1767,7 @@ void AppController::HandleOpenSettings() {
             ApplyPerformancePolicy();
         }
         if (prevMode != settings_.layerMode) {
+            ClearLaunchPin();
             if (settings_.layerMode == LayerMode::DynamicDesktop) {
                 boxesVisible_ = true;
                 boxesRaised_ = false;
@@ -1392,6 +1775,23 @@ void AppController::HandleOpenSettings() {
                     if (b && b->GetHwnd()) ShowWindow(b->GetHwnd(), SW_SHOWNOACTIVATE);
                 }
                 ReattachBoxesToDesktop(true);
+                ReleaseSettingsGuestLayer();
+            } else {
+                // Switched DynamicDesktop -> QuickReveal: detach from desktop layer immediately.
+                if (settingsWin_ && settingsWin_->IsOpen()) {
+                    if (boxesVisible_) {
+                        std::vector<HWND> hwnds = CollectBoxHwnds();
+                        if (!hwnds.empty()) {
+                            raisingBoxes_ = true;
+                            dbl::win::RaiseWindowGroup(hwnds, hwnds[0], true, false);
+                            raisingBoxes_ = false;
+                        }
+                        boxesRaised_ = true;
+                        SyncSettingsGuestLayer();
+                    }
+                } else {
+                    HideBoxesAnimated();
+                }
             }
         } else if (settings_.layerMode == LayerMode::DynamicDesktop &&
                    prevDynamicZOrder && !settings_.dynamicZOrder &&
@@ -1495,41 +1895,95 @@ void AppController::HandleOpenSettings() {
 
     settingsWin_ = std::make_unique<ui::SettingsWindow>(settings_, &sharedD2D_, std::move(cb));
     settingsWin_->CreateAndShow(hInstance_, nullptr);
+    SyncSettingsGuestLayer();
 }
 
 void AppController::HandleSettingsClosed(uint64_t expectedGen) {
     if (expectedGen != settingsGen_) {
         return; // Stale close notification from an earlier SettingsWindow instance.
     }
+    ReleaseSettingsGuestLayer();
     settingsWin_.reset();
     FlushPendingSettingsSave();
-    iconCache_.TrimThumbnails();
-    if (settings_.performanceMode != PerformanceMode::BestExperience) {
+    if (!boxesVisible_ && settings_.performanceMode != PerformanceMode::BestExperience) {
+        iconCache_.TrimThumbnails();
         if (settings_.performanceMode == PerformanceMode::ResourceSaver) {
             sharedD2D_.DiscardScratchDC();
         }
         HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
+    ScheduleBlurCheck();
 }
 
 void AppController::HandlePreviewAnimation() {
+    if (settings_.animEffect == AnimationEffect::None) {
+        return;
+    }
     auto list = BuildAnimatedWindowList();
     if (list.empty()) return;
 
-    const bool hadSettingsOpen = settingsWin_ && settingsWin_->IsOpen();
+    if (!previewActive_) {
+        previewActive_ = true;
+        previewRestoreWasVisible_ = boxesVisible_;
+        previewHadSettingsOpen_ = settingsWin_ && settingsWin_->IsOpen();
+    }
+    const uint64_t myPreviewGen = ++previewGen_;
+    const bool restoreWasVisible = previewRestoreWasVisible_;
+    const bool hadSettingsOpen = previewHadSettingsOpen_;
 
-    // Ensure boxes animate cleanly ABOVE the settings window during preview.
-    for (const auto& item : list) {
-        dbl::win::DetachAndRaise(item.hwnd, true);
+    // Raise preview boxes below taskbar while keeping Settings above them so controls stay usable.
+    std::vector<HWND> hwnds = CollectBoxHwnds();
+    if (!hwnds.empty()) {
+        raisingBoxes_ = true;
+        dbl::win::RaiseWindowGroup(hwnds, hwnds[0], true, false);
+        raisingBoxes_ = false;
+    }
+    if (hadSettingsOpen && settingsWin_ && settingsWin_->IsOpen()) {
+        dbl::win::PlaceWindowAboveGroup(settingsWin_->GetHwnd(), hwnds, true);
+        settingsRaisedGuest_ = true;
     }
 
-    auto restoreAfterPreview = [this, hadSettingsOpen]() {
-        boxesVisible_ = true;
-        boxesRaised_ = (settings_.layerMode == LayerMode::QuickReveal);
-        if (settings_.layerMode == LayerMode::DynamicDesktop) {
-            ReattachBoxesToDesktop(true);
+    auto restoreAfterPreview = [this, myPreviewGen, restoreWasVisible, hadSettingsOpen]() {
+        if (myPreviewGen != previewGen_) {
+            return; // Superseded by a newer preview click.
         }
+        previewActive_ = false;
+
+        if (settings_.layerMode == LayerMode::QuickReveal && !restoreWasVisible) {
+            for (const auto& b : boxes_) {
+                if (b && b->GetHwnd()) {
+                    const BoxConfig& cfg = b->GetConfig();
+                    RECT target = dbl::win::ClampRectToWorkArea(
+                        RECT{cfg.x, cfg.y, cfg.x + cfg.width, cfg.y + cfg.height});
+                    ShowWindow(b->GetHwnd(), SW_HIDE);
+                    SetWindowPos(b->GetHwnd(), nullptr,
+                                 target.left, target.top,
+                                 target.right - target.left, target.bottom - target.top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            boxesVisible_ = false;
+            boxesRaised_ = false;
+            ReleaseSettingsGuestLayer();
+            CleanupAfterBoxesHidden();
+        } else if (settings_.layerMode == LayerMode::DynamicDesktop) {
+            boxesVisible_ = true;
+            boxesRaised_ = false;
+            ReattachBoxesToDesktop(true);
+            ReleaseSettingsGuestLayer();
+        } else {
+            boxesVisible_ = true;
+            boxesRaised_ = true;
+            std::vector<HWND> curHwnds = CollectBoxHwnds();
+            if (!curHwnds.empty()) {
+                raisingBoxes_ = true;
+                dbl::win::RaiseWindowGroup(curHwnds, curHwnds[0], true, false);
+                raisingBoxes_ = false;
+            }
+            SyncSettingsGuestLayer();
+        }
+
         if (hadSettingsOpen && settingsWin_ && settingsWin_->IsOpen()) {
             settingsWin_->BringToFront();
         }
@@ -1556,11 +2010,18 @@ void AppController::HandlePreviewAnimation() {
         settings_.animEffect,
         settings_.slideDirection,
         settings_.animSpeed,
-        [this, restoreAfterPreview](bool finishedShowing) {
-            if (!finishedShowing) {
+        [this, myPreviewGen, restoreAfterPreview, hadSettingsOpen](bool finishedShowing) {
+            if (!finishedShowing && myPreviewGen == previewGen_) {
                 auto showList = BuildAnimatedWindowList();
-                for (const auto& item : showList) {
-                    dbl::win::DetachAndRaise(item.hwnd, true);
+                std::vector<HWND> curHwnds = CollectBoxHwnds();
+                if (!curHwnds.empty()) {
+                    raisingBoxes_ = true;
+                    dbl::win::RaiseWindowGroup(curHwnds, curHwnds[0], true, false);
+                    raisingBoxes_ = false;
+                }
+                if (hadSettingsOpen && settingsWin_ && settingsWin_->IsOpen()) {
+                    dbl::win::PlaceWindowAboveGroup(settingsWin_->GetHwnd(), curHwnds, true);
+                    settingsRaisedGuest_ = true;
                 }
                 animDriver_.StartBatch(
                     showList,

@@ -75,15 +75,32 @@ private:
     void UpdateHotkey(const HotkeyConfig& hk, bool showBalloonOnFail);
 
     void ToggleBoxes(bool fromTrayClick = false);
-    void ShowBoxesAnimated(bool raiseTopmost);
+    void ShowBoxesAnimated(bool raiseTopmost, bool fromTray = false, bool preserveSourceForeground = false);
     void HideBoxesAnimated();
     void ReattachBoxesToDesktop(bool forceBottom = false);
-    void RaiseBoxesToForeground();
+    void RaiseBoxesToForeground(bool fromTray = false);
     void RaiseBoxesAboveWindows(ui::BoxWindow* activeBox);
     void PlaceBoxesDirectlyBelow(HWND anchorHwnd);
-    void ClearExplorerPin();
+    void ClearLaunchPin();
+    bool IsSameLaunchedWindow(HWND fg, bool fgIsSettings) const;
     std::vector<HWND> CollectBoxHwnds() const;
     static bool IsExplorerFolderWindow(HWND hwnd);
+    static bool IsDesktopBackgroundWindow(HWND hwnd);
+    static bool IsTaskbarOnlyWindow(HWND hwnd);
+    void RecordDesktopDismiss();
+    bool ConsumeDesktopDismissForDoubleClick(POINT pt);
+    void SyncSettingsGuestLayer();
+    void ReleaseSettingsGuestLayer();
+    void ClampBoxesToDisplay();
+    void OnForegroundChanged(HWND fg);
+    static void CALLBACK WinEventProcStatic(
+        HWINEVENTHOOK hook,
+        DWORD event,
+        HWND hwnd,
+        LONG idObject,
+        LONG idChild,
+        DWORD dwEventThread,
+        DWORD dwmsEventTime);
     void ScheduleBlurCheck();
     void PerformBlurCheck();
     bool IsOurWindow(HWND hwnd) const;
@@ -123,6 +140,9 @@ private:
     bool boxesVisible_ = false;
     bool boxesRaised_ = false;
     bool raisingBoxes_ = false;
+    bool raisedFromTray_ = false;
+    bool settingsRaisedGuest_ = false;
+    bool trayMenuActive_ = false;
     bool smokeHidOnce_ = false;
     bool shuttingDown_ = false;
     int externalModalDepth_ = 0;
@@ -132,9 +152,23 @@ private:
     bool settingsSavePending_ = false;
     uint64_t lastTaskbarBlurHideMs_ = 0;
     uint64_t lastDesktopBlurHideMs_ = 0;
+    POINT lastDesktopBlurHidePt_{};
+    bool hasLastDesktopBlurHide_ = false;
     uint64_t trayRightClickGuardUntilMs_ = 0;
-    uint64_t pendingExplorerLaunchUntilMs_ = 0;
-    HWND pinnedBelowExplorerHwnd_ = nullptr;
+    uint64_t pendingLaunchUntilMs_ = 0;
+    uint64_t launchStartedMs_ = 0;
+    ui::BoxWindow* launchSourceBox_ = nullptr;
+    HWND launchPrevFg_ = nullptr;
+    HWND pinnedBelowHwnd_ = nullptr;
+    DWORD pinnedBelowPid_ = 0;
+    bool previewActive_ = false;
+    uint64_t previewGen_ = 0;
+    bool previewRestoreWasVisible_ = false;
+    bool previewHadSettingsOpen_ = false;
+    RECT lastVirtualScreenRect_{};
+    int lastMonitorCount_ = 0;
+    HWINEVENTHOOK fgEventHook_ = nullptr;
+    static AppController* s_instance_;
     HICON colorTrayIcon_ = nullptr;
     HICON monoLightTrayIcon_ = nullptr;
     HICON monoDarkTrayIcon_ = nullptr;

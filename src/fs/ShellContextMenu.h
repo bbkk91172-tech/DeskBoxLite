@@ -22,6 +22,11 @@ public:
     ShellContextMenu& operator=(const ShellContextMenu&) = delete;
 
     bool ShowForPaths(HWND owner, const std::vector<std::wstring>& paths, POINT screenPt);
+    bool ShowForPaths(
+        HWND owner,
+        const std::vector<std::wstring>& paths,
+        POINT screenPt,
+        bool* outLikelyLaunchedExternal);
 
     // Forward WM_INITMENUPOPUP, WM_DRAWITEM, WM_MEASUREITEM, WM_MENUCHAR from owner WndProc.
     bool HandleWindowMessage(

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/Types.h"
+#include "fs/FileOperations.h"
 
 namespace dbl::fs {
 
@@ -19,6 +20,8 @@ class BoxDropTarget final : public IDropTarget {
 public:
     using HoverCallback = std::function<void(bool isHovering, DWORD effect)>;
     using DroppedCallback = std::function<void(DWORD effect)>;
+    using DropResultCallback = std::function<void(FileOpResult result)>;
+    using BlurBlockCallback = std::function<void(bool active)>;
 
     BoxDropTarget(
         std::wstring destDir,
@@ -28,6 +31,9 @@ public:
 
     void SetDestDir(const std::wstring& destDir);
     void SetDropAction(DropAction action);
+    void SetDropResultCallback(DropResultCallback onDropResult);
+    void SetBlurBlockCallback(BlurBlockCallback onBlurBlock);
+    bool IsSameDirBlocked() const { return sameDirBlocked_; }
 
     // IUnknown
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
@@ -63,8 +69,11 @@ private:
     HWND ownerHwnd_ = nullptr;
     HoverCallback onHover_;
     DroppedCallback onDropped_;
+    DropResultCallback onDropResult_;
+    BlurBlockCallback onBlurBlock_;
     std::vector<std::wstring> draggedPaths_;
     bool hasFiles_ = false;
+    bool sameDirBlocked_ = false;
     bool lastHoverState_ = false;
     DWORD lastEffect_ = DROPEFFECT_NONE;
 };

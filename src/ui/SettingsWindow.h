@@ -149,6 +149,7 @@ private:
         int sliderMax = 100;
         int sliderValue = 0;
         bool enabled = true;
+        bool stacked = false;
         float height = 62.0f;
 
         D2D1_RECT_F cardRect{};
@@ -238,6 +239,7 @@ private:
     void HandleHotkeySlotClick(int slot);
     void ApplySliderValue(RowModel& row, int newValue);
     void SetSliderFromPoint(RowModel& row, float dipX);
+    void MaybeApplySelfAppearanceThrottled();
     void NotifySettingsChanged();
     void ApplySelfAppearance();
     void SetHotkeyRecording(bool recording, bool restorePrevious = true);
@@ -374,6 +376,11 @@ private:
     ItemId draggingSliderId_ = ItemId::None;
     int draggingHue_ = -1;
     float customHue_ = 207.0f;
+    uint64_t lastDragBackdropMs_ = 0;
+
+    // Cached system appearance for filtering unrelated WM_SETTINGCHANGE broadcasts
+    bool lastSystemDark_ = false;
+    uint32_t lastSystemAccent_ = 0;
 
     // Reset confirm modal dialog
     bool dialogOpen_ = false;

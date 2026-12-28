@@ -467,7 +467,7 @@ void AnimationDriver::OnTimer() {
         : EvaluateCubicBezier(rawT, 0.32, 0.0, 0.67, 0.0);
 
     const double targetProgress = showing_ ? 1.0 : 0.0;
-    lastProgress_ = startProgress_ + (targetProgress - startProgress_) * rawT;
+    lastProgress_ = std::clamp(startProgress_ + (targetProgress - startProgress_) * eased, 0.0, 1.0);
     ApplyFrame(eased);
 }
 

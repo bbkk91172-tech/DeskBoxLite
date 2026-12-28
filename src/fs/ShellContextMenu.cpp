@@ -4,6 +4,8 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 
+#include <cwctype>
+
 #include "fs/FileOperations.h"
 
 namespace dbl::fs {
@@ -11,6 +13,30 @@ namespace {
 
 constexpr UINT kCmdFirst = 1;
 constexpr UINT kCmdLast = 0x7FFF;
+
+bool IsNonLaunchVerb(const std::wstring& lowerVerb) {
+    return lowerVerb == L"cut" ||
+           lowerVerb == L"copy" ||
+           lowerVerb == L"delete" ||
+           lowerVerb == L"rename" ||
+           lowerVerb == L"link" ||
+           lowerVerb == L"paste" ||
+           lowerVerb == L"copyaspath" ||
+           lowerVerb == L"pintohome" ||
+           lowerVerb == L"pintostartscreen" ||
+           lowerVerb == L"pin" ||
+           lowerVerb == L"unpin" ||
+           lowerVerb == L"removefromhome";
+}
+
+std::wstring ToLowerVerb(const wchar_t* s) {
+    std::wstring out;
+    if (!s) return out;
+    for (const wchar_t* p = s; *p != L'\0'; ++p) {
+        out.push_back(static_cast<wchar_t>(std::towlower(*p)));
+    }
+    return out;
+}
 
 struct PidlGuard {
     PIDLIST_ABSOLUTE pidl = nullptr;
@@ -61,6 +87,17 @@ bool ShellContextMenu::ShowForPaths(
     HWND owner,
     const std::vector<std::wstring>& paths,
     POINT screenPt) {
+    return ShowForPaths(owner, paths, screenPt, nullptr);
+}
+
+bool ShellContextMenu::ShowForPaths(
+    HWND owner,
+    const std::vector<std::wstring>& paths,
+    POINT screenPt,
+    bool* outLikelyLaunchedExternal) {
+    if (outLikelyLaunchedExternal) {
+        *outLikelyLaunchedExternal = false;
+    }
     if (!owner || paths.empty()) {
         return false;
     }
@@ -165,6 +202,15 @@ bool ShellContextMenu::ShowForPaths(
 
     bool invoked = false;
     if (cmd >= kCmdFirst && cmd <= kCmdLast) {
+        wchar_t verbBuf[128]{};
+        bool hasVerb = SUCCEEDED(contextMenu->GetCommandString(
+            cmd - kCmdFirst,
+            GCS_VERBW,
+            nullptr,
+            reinterpret_cast<LPSTR>(verbBuf),
+            static_cast<UINT>(sizeof(verbBuf) / sizeof(verbBuf[0]))));
+        const std::wstring lowerVerb = hasVerb ? ToLowerVerb(verbBuf) : std::wstring{};
+
         CMINVOKECOMMANDINFOEX ici{};
         ici.cbSize = sizeof(ici);
         ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
@@ -181,6 +227,9 @@ bool ShellContextMenu::ShowForPaths(
         ici.ptInvoke = screenPt;
 
         invoked = SUCCEEDED(contextMenu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici)));
+        if (invoked && outLikelyLaunchedExternal) {
+            *outLikelyLaunchedExternal = lowerVerb.empty() || !IsNonLaunchVerb(lowerVerb);
+        }
     }
 
     DestroyMenu(hMenu);

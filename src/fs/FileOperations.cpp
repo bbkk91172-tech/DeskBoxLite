@@ -649,9 +649,9 @@ bool OpenInExplorer(const std::wstring& path, bool selectItem) {
     return res > 32;
 }
 
-bool DeleteToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
+FileOpResult DeleteToRecycleBinEx(HWND owner, const std::vector<std::wstring>& paths) {
     if (paths.empty()) {
-        return false;
+        return FileOpResult::Failed;
     }
     std::vector<std::wstring> normalized;
     normalized.reserve(paths.size());
@@ -662,7 +662,7 @@ bool DeleteToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
         }
     }
     if (normalized.empty()) {
-        return false;
+        return FileOpResult::Failed;
     }
 
     std::wstring fromBuf = BuildDoubleNullBuffer(normalized);
@@ -672,8 +672,15 @@ bool DeleteToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
     op.pFrom = fromBuf.c_str();
     op.fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
 
-    int res = SHFileOperationW(&op);
-    return res == 0 && !op.fAnyOperationsAborted;
+    const int res = SHFileOperationW(&op);
+    if (op.fAnyOperationsAborted || res == ERROR_CANCELLED) {
+        return FileOpResult::Cancelled;
+    }
+    return (res == 0) ? FileOpResult::Succeeded : FileOpResult::Failed;
+}
+
+bool DeleteToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
+    return DeleteToRecycleBinEx(owner, paths) == FileOpResult::Succeeded;
 }
 
 bool RenameEntry(
@@ -775,22 +782,23 @@ bool CreateNewFolder(
     return false;
 }
 
-bool TransferFiles(
+FileOpResult TransferFilesEx(
     HWND owner,
     const std::vector<std::wstring>& srcPaths,
     const std::wstring& destDir,
     bool move) {
     std::wstring normDest = NormalizePath(destDir);
     if (normDest.empty() || srcPaths.empty()) {
-        return false;
+        return FileOpResult::Failed;
     }
     const DWORD destAttrs = GetFileAttributesW(normDest.c_str());
     if (destAttrs == INVALID_FILE_ATTRIBUTES || (destAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        return false;
+        return FileOpResult::Failed;
     }
 
     std::vector<std::wstring> sameDirCopy;
     std::vector<std::wstring> otherFiles;
+    bool skippedNoOp = false;
 
     for (const auto& raw : srcPaths) {
         std::wstring s = NormalizePath(raw);
@@ -798,11 +806,13 @@ bool TransferFiles(
             continue;
         }
         if (ArePathsEqual(s, normDest) || IsSubpathOf(normDest, s)) {
+            skippedNoOp = true;
             continue;
         }
         std::wstring parent = GetParentDirectory(s);
         bool sameDir = ArePathsEqual(parent, normDest);
         if (move && sameDir) {
+            skippedNoOp = true;
             continue;
         }
         if (!move && sameDir) {
@@ -813,13 +823,14 @@ bool TransferFiles(
     }
 
     if (sameDirCopy.empty() && otherFiles.empty()) {
-        return false;
+        return skippedNoOp ? FileOpResult::NoOp : FileOpResult::Failed;
     }
 
     std::wstring toBuf = BuildDoubleNullBuffer({normDest});
-    bool allOk = true;
-    auto runBatch = [&](const std::vector<std::wstring>& batch, bool renameOnCollision) -> bool {
-        if (batch.empty()) return true;
+    bool anyCancelled = false;
+    bool anyFailed = false;
+    auto runBatch = [&](const std::vector<std::wstring>& batch, bool renameOnCollision) {
+        if (batch.empty()) return;
         std::wstring fromBuf = BuildDoubleNullBuffer(batch);
         SHFILEOPSTRUCTW op{};
         op.hwnd = owner;
@@ -827,17 +838,31 @@ bool TransferFiles(
         op.pFrom = fromBuf.c_str();
         op.pTo = toBuf.c_str();
         op.fFlags = FOF_ALLOWUNDO | (renameOnCollision ? FOF_RENAMEONCOLLISION : 0);
-        int res = SHFileOperationW(&op);
-        return res == 0 && !op.fAnyOperationsAborted;
+        const int res = SHFileOperationW(&op);
+        if (op.fAnyOperationsAborted || res == ERROR_CANCELLED) {
+            anyCancelled = true;
+        } else if (res != 0) {
+            anyFailed = true;
+        }
     };
 
     if (!sameDirCopy.empty()) {
-        allOk = runBatch(sameDirCopy, true) && allOk;
+        runBatch(sameDirCopy, true);
     }
     if (!otherFiles.empty()) {
-        allOk = runBatch(otherFiles, false) && allOk;
+        runBatch(otherFiles, false);
     }
-    return allOk;
+    if (anyFailed) return FileOpResult::Failed;
+    if (anyCancelled) return FileOpResult::Cancelled;
+    return FileOpResult::Succeeded;
+}
+
+bool TransferFiles(
+    HWND owner,
+    const std::vector<std::wstring>& srcPaths,
+    const std::wstring& destDir,
+    bool move) {
+    return TransferFilesEx(owner, srcPaths, destDir, move) == FileOpResult::Succeeded;
 }
 
 bool CreateShortcut(const std::wstring& targetPath, const std::wstring& destDir) {
@@ -1115,9 +1140,9 @@ bool ShowPropertiesDialog(HWND owner, const std::wstring& path) {
     return ShellExecuteExW(&sei) != FALSE;
 }
 
-bool PasteFromClipboard(HWND owner, const std::wstring& destDir) {
+FileOpResult PasteFromClipboardEx(HWND owner, const std::wstring& destDir) {
     if (!OpenClipboard(owner)) {
-        return false;
+        return FileOpResult::Failed;
     }
 
     std::vector<std::wstring> paths;
@@ -1156,13 +1181,41 @@ bool PasteFromClipboard(HWND owner, const std::wstring& destDir) {
     CloseClipboard();
 
     if (paths.empty()) {
-        return false;
+        return FileOpResult::NoOp;
     }
-    return TransferFiles(owner, paths, destDir, isMove);
+    return TransferFilesEx(owner, paths, destDir, isMove);
+}
+
+bool PasteFromClipboard(HWND owner, const std::wstring& destDir) {
+    return PasteFromClipboardEx(owner, destDir) == FileOpResult::Succeeded;
 }
 
 bool HasClipboardFiles() {
     return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+}
+
+bool AreAllPathsInDirectory(
+    const std::vector<std::wstring>& srcPaths,
+    const std::wstring& destDir) {
+    std::wstring normDest = NormalizePath(destDir);
+    if (srcPaths.empty() || normDest.empty()) {
+        return false;
+    }
+    bool anyValid = false;
+    for (const auto& raw : srcPaths) {
+        std::wstring s = NormalizePath(raw);
+        if (s.empty()) {
+            continue;
+        }
+        anyValid = true;
+        if (ArePathsEqual(s, normDest) || IsSubpathOf(normDest, s)) {
+            return false;
+        }
+        if (!ArePathsEqual(GetParentDirectory(s), normDest)) {
+            return false;
+        }
+    }
+    return anyValid;
 }
 
 bool PickFolderDialog(

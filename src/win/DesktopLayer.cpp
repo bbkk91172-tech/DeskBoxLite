@@ -41,7 +41,12 @@ void PlaceAboveDesktopHost(HWND hwnd, HWND host) {
     HWND insertAfter = GetWindow(host, GW_HWNDPREV);
     if (!insertAfter || IsWindowAboveTaskbar(insertAfter)) {
         HWND anchor = FindLowestTaskbarAnchor();
-        insertAfter = (anchor && anchor != hwnd) ? anchor : HWND_TOPMOST;
+        if (anchor && anchor != hwnd) {
+            insertAfter = anchor;
+        } else {
+            // Avoid blindly passing HWND_TOPMOST when no taskbar anchor is visible.
+            return;
+        }
     }
     if (insertAfter == hwnd) {
         return;
@@ -117,21 +122,23 @@ bool IsTaskbarOrTrayClass(const wchar_t* className) {
 
 HWND FindLowestTaskbarAnchor() {
     HWND lastTaskbar = nullptr;
+    HWND lastHiddenTopmostTaskbar = nullptr;
     for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
         if ((GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
             // Topmost windows are strictly grouped at the front of the Z-order chain.
             break;
         }
-        if (!IsWindowVisible(cur)) {
-            continue;
-        }
         wchar_t className[96]{};
         if (GetClassNameW(cur, className, static_cast<int>(sizeof(className) / sizeof(className[0]))) > 0 &&
             IsTaskbarOrTrayClass(className)) {
-            lastTaskbar = cur;
+            if (IsWindowVisible(cur)) {
+                lastTaskbar = cur;
+            } else {
+                lastHiddenTopmostTaskbar = cur;
+            }
         }
     }
-    return lastTaskbar;
+    return lastTaskbar ? lastTaskbar : lastHiddenTopmostTaskbar;
 }
 
 bool IsWindowAboveTaskbar(HWND hwnd) {
@@ -219,7 +226,13 @@ void DetachAndRaise(HWND hwnd, bool topmost) {
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         } else {
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            // No taskbar anchor available (e.g. Explorer restarting): avoid blindly promoting above
+            // full-screen apps/overlays by raising within the normal non-topmost band.
+            if (IsWindowTopMost(hwnd)) {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     } else {
@@ -273,7 +286,12 @@ void RaiseWindowGroup(const std::vector<HWND>& hwnds,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
         } else {
-            SetWindowPos(first, HWND_TOPMOST, 0, 0, 0, 0,
+            // No taskbar anchor available (e.g. Explorer restarting): keep below potential overlays.
+            if (IsWindowTopMost(first)) {
+                SetWindowPos(first, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            SetWindowPos(first, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         if (activatePrimary && IsWindowVisible(first)) {
@@ -313,18 +331,35 @@ void PlaceWindowGroupBelow(const std::vector<HWND>& hwnds, HWND anchorHwnd) {
         return;
     }
 
-    HWND prev = anchorHwnd;
+    std::vector<HWND> valid;
+    valid.reserve(hwnds.size());
     for (HWND h : hwnds) {
         if (!h || !IsWindow(h) || h == anchorHwnd) {
             continue;
         }
+        valid.push_back(h);
+    }
+    if (valid.empty()) {
+        return;
+    }
+
+    const bool anchorTopMost = IsWindowTopMost(anchorHwnd);
+
+    // Pass 1: detach owner links and align topmost band on EVERY sibling first so no box can
+    // ever remain WS_EX_TOPMOST while another sibling has already been demoted below anchorHwnd.
+    for (HWND h : valid) {
         if (GetWindowLongPtrW(h, GWLP_HWNDPARENT) != 0) {
             SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
         }
-        if (IsWindowTopMost(h) && !IsWindowTopMost(anchorHwnd)) {
+        if (!anchorTopMost && IsWindowTopMost(h)) {
             SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
+    }
+
+    // Pass 2: chain every sibling contiguously directly underneath anchorHwnd.
+    HWND prev = anchorHwnd;
+    for (HWND h : valid) {
         SetWindowPos(h, prev, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         prev = h;
@@ -335,34 +370,35 @@ bool AreWindowsBelowAnchor(const std::vector<HWND>& hwnds, HWND anchorHwnd) {
     if (!anchorHwnd || !IsWindow(anchorHwnd)) {
         return false;
     }
-    int anchorRank = -1;
-    int rank = 0;
+    bool seenAnchor = false;
+    size_t remaining = 0;
+    for (HWND h : hwnds) {
+        if (h && IsWindow(h) && IsWindowVisible(h) && h != anchorHwnd) {
+            ++remaining;
+        }
+    }
+    if (remaining == 0) {
+        return true;
+    }
     for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
         if (cur == anchorHwnd) {
-            anchorRank = rank;
-            break;
-        }
-        ++rank;
-    }
-    if (anchorRank < 0) {
-        return false;
-    }
-    for (HWND h : hwnds) {
-        if (!h || !IsWindow(h) || !IsWindowVisible(h) || h == anchorHwnd) {
+            seenAnchor = true;
             continue;
         }
-        int r = 0;
-        for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
-            if (cur == h) {
-                if (r <= anchorRank) {
+        for (HWND h : hwnds) {
+            if (cur == h && IsWindowVisible(cur) && cur != anchorHwnd) {
+                if (!seenAnchor) {
                     return false;
+                }
+                --remaining;
+                if (remaining == 0) {
+                    return true;
                 }
                 break;
             }
-            ++r;
         }
     }
-    return true;
+    return seenAnchor && remaining == 0;
 }
 
 void SyncShowDesktopZOrder(const std::vector<HWND>& restingWindows) {
@@ -452,6 +488,74 @@ bool AreWindowsSplitByOtherWindow(const std::vector<HWND>& windows) {
         }
     }
     return false;
+}
+
+std::vector<HWND> FilterWindowsOnMonitor(const std::vector<HWND>& hwnds, HWND referenceHwnd) {
+    if (!referenceHwnd || !IsWindow(referenceHwnd)) {
+        return hwnds;
+    }
+    HMONITOR refMon = MonitorFromWindow(referenceHwnd, MONITOR_DEFAULTTONEAREST);
+    if (!refMon) {
+        return hwnds;
+    }
+    std::vector<HWND> filtered;
+    filtered.reserve(hwnds.size());
+    for (HWND h : hwnds) {
+        if (!h || !IsWindow(h)) {
+            continue;
+        }
+        if (h == referenceHwnd || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == refMon) {
+            filtered.push_back(h);
+        }
+    }
+    return filtered;
+}
+
+void EnsureTopMostBelowTaskbar(HWND hwnd, bool makeTopMost) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    if (!makeTopMost) {
+        if (IsWindowTopMost(hwnd)) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        return;
+    }
+    HWND anchor = FindLowestTaskbarAnchor();
+    if (anchor && anchor != hwnd) {
+        SetWindowPos(hwnd, anchor, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        EnsureWindowBelowTaskbar(hwnd);
+    } else {
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+void PlaceWindowAboveGroup(HWND guestHwnd, const std::vector<HWND>& groupHwnds, bool topmost) {
+    if (!guestHwnd || !IsWindow(guestHwnd)) {
+        return;
+    }
+    EnsureTopMostBelowTaskbar(guestHwnd, topmost);
+    if (!groupHwnds.empty()) {
+        HWND prev = guestHwnd;
+        for (HWND h : groupHwnds) {
+            if (!h || !IsWindow(h) || h == guestHwnd) {
+                continue;
+            }
+            if (!topmost && IsWindowTopMost(h)) {
+                SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+            SetWindowPos(h, prev, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            if (topmost) {
+                EnsureWindowBelowTaskbar(h);
+            }
+            prev = h;
+        }
+    }
 }
 
 RECT GetMonitorWorkAreaForRect(const RECT& rc) {

@@ -120,6 +120,23 @@ WPARAM ResolveProcessKeyVk(HWND hwnd, LPARAM lp) {
     return VK_PROCESSKEY;
 }
 
+bool IsSystemSensitiveHotkey(const HotkeyConfig& hk) {
+    if (hk.vk == VK_SPACE && hk.modifiers == MOD_ALT) return true;
+    if (hk.vk == VK_TAB && hk.modifiers == MOD_ALT) return true;
+    if (hk.vk == VK_F4 && hk.modifiers == MOD_ALT) return true;
+    if ((hk.vk == 'D' || hk.vk == 'E' || hk.vk == 'L' || hk.vk == 'R') && hk.modifiers == MOD_WIN) return true;
+    return false;
+}
+
+bool IsHookPassthroughSystemCombo(UINT vk, UINT mods) {
+    if (vk == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT)) return true;
+    if (vk == VK_TAB && (mods & MOD_ALT)) return true;
+    if (vk == VK_F4 && (mods & MOD_ALT)) return true;
+    if ((vk == 'L' || vk == 'D') && (mods & MOD_WIN)) return true;
+    if (vk == VK_ESCAPE && (mods & MOD_CONTROL) && (mods & MOD_SHIFT)) return true;
+    return false;
+}
+
 std::wstring HotkeyLabel(const HotkeyConfig& hk) {
     return hk.vk == 0 ? L"未设置" : FormatHotkeyText(hk);
 }
@@ -178,7 +195,9 @@ SettingsWindow::SettingsWindow(const AppSettings& settings, SharedD2D* d2d, Sett
     : settings_(settings),
       d2d_(d2d),
       callbacks_(std::move(callbacks)),
-      customHue_(RgbToHue(settings.customAccentColor)) {
+      customHue_(RgbToHue(settings.customAccentColor)),
+      lastSystemDark_(IsSystemDarkTheme()),
+      lastSystemAccent_(ResolveSystemAccentRgb()) {
 }
 
 SettingsWindow::~SettingsWindow() {
@@ -523,6 +542,24 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnMouseLeave();
             return 0;
 
+        case WM_NCLBUTTONDOWN:
+        case WM_NCRBUTTONDOWN:
+            if (dropdownOpen_) {
+                CloseDropdown();
+            }
+            break;
+
+        case WM_ENTERSIZEMOVE:
+            if (recordingHotkey_) {
+                SetHotkeyRecording(false, true);
+                RebuildRows();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (dropdownOpen_) {
+                CloseDropdown();
+            }
+            break;
+
         case WM_LBUTTONDOWN:
             SetFocus(hwnd_);
             OnLButtonDown(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), wp);
@@ -599,7 +636,13 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 OnKeyDown(resolvedVk, true, mods);
                 return 0;
             }
-            if (wp == VK_F4) break;
+            if (wp == VK_F4) {
+                if (dialogOpen_) {
+                    CloseDialog();
+                    return 0;
+                }
+                break;
+            }
             OnKeyDown(wp, true, CurrentModifiers());
             return 0;
         }
@@ -628,20 +671,37 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE && recordingHotkey_) {
-                SetHotkeyRecording(false, true);
-                RebuildRows();
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (LOWORD(wp) == WA_INACTIVE) {
+                bool needRebuild = false;
+                if (recordingHotkey_) {
+                    SetHotkeyRecording(false, true);
+                    needRebuild = true;
+                }
+                if (dropdownOpen_) {
+                    CloseDropdown();
+                }
+                if (needRebuild) {
+                    RebuildRows();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             break;
 
-        case WM_KILLFOCUS:
+        case WM_KILLFOCUS: {
+            bool needRebuild = false;
             if (recordingHotkey_) {
                 SetHotkeyRecording(false, true);
+                needRebuild = true;
+            }
+            if (dropdownOpen_) {
+                CloseDropdown();
+            }
+            if (needRebuild) {
                 RebuildRows();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        }
 
         case WM_CAPTURECHANGED: {
             const bool endedDrag = draggingSlider_ || draggingHue_ >= 0;
@@ -651,6 +711,7 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             draggingSlider_ = false;
             draggingSliderId_ = ItemId::None;
             draggingHue_ = -1;
+            lastDragBackdropMs_ = 0;
             draggingScrollbar_ = false;
             pressedRowIndex_ = -1;
             pressedSlot_ = 0;
@@ -697,13 +758,25 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
 
-        case WM_SETTINGCHANGE:
-            if (settings_.themeMode == ThemeMode::System) {
-                ApplySelfAppearance();
+        case WM_SETTINGCHANGE: {
+            const bool sysDark = IsSystemDarkTheme();
+            const uint32_t sysAccent = ResolveSystemAccentRgb();
+            const bool themeChanged = (sysDark != lastSystemDark_);
+            const bool accentChanged = (sysAccent != lastSystemAccent_);
+            lastSystemDark_ = sysDark;
+            lastSystemAccent_ = sysAccent;
+            if (!themeChanged && !accentChanged) {
+                return 0;
             }
-            RebuildRows();
-            InvalidateRect(hwnd, nullptr, FALSE);
+            const bool usesSysTheme = (settings_.themeMode == ThemeMode::System);
+            const bool usesSysAccent = (settings_.accentColorMode == AccentColorMode::System);
+            if ((themeChanged && usesSysTheme) || (accentChanged && usesSysAccent)) {
+                ApplySelfAppearance();
+                RebuildRows();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
+        }
 
         case WM_DPICHANGED:
             HandleDpiChanged(hwnd, HIWORD(wp), reinterpret_cast<RECT*>(lp));
@@ -987,7 +1060,7 @@ SettingsWindow::RowModel SettingsWindow::MakeRow(ItemId id) const {
             r.kind = RowKind::Toggle;
             r.icon = IconKind::Sparkle;
             r.title = L"双击桌面空白处呼出/隐藏";
-            r.desc = L"像 DeskBox 一样双击桌面空白区域即可显示或收起全部收纳盒（双击图标不触发）";
+            r.desc = L"双击桌面空白区域切换显示或收起收纳盒（置顶态下可先退回桌面；双击图标不触发）";
             r.toggleOn = settings_.desktopDoubleClickEnabled;
             break;
 
@@ -1002,16 +1075,18 @@ SettingsWindow::RowModel SettingsWindow::MakeRow(ItemId id) const {
             r.selectedIndex = settings_.layerMode == LayerMode::DynamicDesktop ? 0 : 1;
             break;
 
-        case ItemId::DynamicZOrder:
+        case ItemId::DynamicZOrder: {
+            const bool isDynamicDesktop = (settings_.layerMode == LayerMode::DynamicDesktop);
             r.kind = RowKind::Toggle;
             r.icon = IconKind::Layers;
             r.title = L"动态层级（点击置顶 / 失焦置底）";
-            r.desc = settings_.layerMode == LayerMode::DynamicDesktop
+            r.desc = isDynamicDesktop
                 ? L"常驻桌面时，点击格子显示在软件之上，点击软件后格子回到软件之下"
                 : L"仅在“动态常驻桌面”模式下生效";
-            r.toggleOn = settings_.dynamicZOrder;
-            r.enabled = (settings_.layerMode == LayerMode::DynamicDesktop);
+            r.toggleOn = isDynamicDesktop ? settings_.dynamicZOrder : false;
+            r.enabled = isDynamicDesktop;
             break;
+        }
 
         case ItemId::AnimEffect:
             r.kind = RowKind::Dropdown;
@@ -1043,14 +1118,19 @@ SettingsWindow::RowModel SettingsWindow::MakeRow(ItemId id) const {
             r.enabled = settings_.animEffect != AnimationEffect::None;
             break;
 
-        case ItemId::PreviewAnimation:
+        case ItemId::PreviewAnimation: {
+            const bool hasAnim = (settings_.animEffect != AnimationEffect::None);
             r.kind = RowKind::Buttons;
             r.icon = IconKind::Play;
             r.title = L"预览动画";
-            r.desc = L"立即播放一次当前的收纳盒弹出与隐藏效果";
+            r.desc = hasAnim
+                ? L"演示全部桌面收纳盒的弹出与隐藏效果"
+                : L"当前为“无动画”，请先选择过渡效果后再预览";
             r.btn1Text = L"播放预览";
-            r.btn1Accent = true;
+            r.btn1Accent = hasAnim;
+            r.enabled = hasAnim;
             break;
+        }
 
         case ItemId::SnapEnabled:
             r.kind = RowKind::Toggle;
@@ -1156,6 +1236,8 @@ void SettingsWindow::RebuildRows(bool resetScroll) {
     BuildRowsForPage(page_, rows_);
     if (resetScroll) {
         scrollOffset_ = 0.0f;
+        hotkeyStatusText_.clear();
+        hotkeyError_ = false;
     }
 
     focusedRowIndex_ = -1;
@@ -1195,7 +1277,13 @@ void SettingsWindow::LayoutRows() {
             r.height = 26.0f;
         }
 
-        r.cardRect = D2D1::RectF(left, contentY - scrollOffset_, left + cardW, contentY - scrollOffset_ + r.height);
+        const bool isStackedButtons = (r.kind == RowKind::Buttons && !r.btn3Text.empty() && cardW < 510.0f);
+        const bool isStackedHotkey = (r.kind == RowKind::Hotkey && cardW < 500.0f);
+        const bool isStackedSwatches = (r.kind == RowKind::Swatches && cardW < 530.0f);
+        r.stacked = (isStackedButtons || isStackedHotkey || isStackedSwatches);
+        const float rowH = r.stacked ? 98.0f : r.height;
+
+        r.cardRect = D2D1::RectF(left, contentY - scrollOffset_, left + cardW, contentY - scrollOffset_ + rowH);
         r.ctrl1Rect = EmptyRect();
         r.ctrl2Rect = EmptyRect();
         r.ctrl3Rect = EmptyRect();
@@ -1203,7 +1291,7 @@ void SettingsWindow::LayoutRows() {
         for (int s = 0; s < 6; ++s) r.swatchRects[s] = EmptyRect();
 
         const float cardRight = r.cardRect.right;
-        const float cy = (r.cardRect.top + r.cardRect.bottom) * 0.5f;
+        const float cy = r.stacked ? (r.cardRect.bottom - 24.0f) : ((r.cardRect.top + r.cardRect.bottom) * 0.5f);
         const float rRight = cardRight - 16.0f;
 
         if (r.kind == RowKind::Toggle) {
@@ -1265,7 +1353,7 @@ void SettingsWindow::LayoutRows() {
             r.ctrl1Rect = D2D1::RectF(rRight - 140.0f, cy - 18.0f, rRight, cy + 18.0f);
         }
 
-        contentY += r.height + kCardGap;
+        contentY += rowH + kCardGap;
     }
 
     const float totalH = (contentY - kContentTopInset) + 18.0f;
@@ -1361,8 +1449,11 @@ LRESULT CALLBACK SettingsWindow::HotkeyHookProc(int nCode, WPARAM wp, LPARAM lp)
             }
             const UINT mods = ModsFromHookMask(hookHeldModsMask_);
 
-            // Never block Ctrl+Alt+Delete
-            if (vk == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT)) {
+            // Never block Windows system shortcuts (Alt+Tab, Alt+F4, Win+L, Win+D, Ctrl+Shift+Esc, Ctrl+Alt+Del).
+            if (isDown && IsHookPassthroughSystemCombo(vk, mods)) {
+                if (!(vk == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT))) {
+                    PostMessageW(recordingHwnd_, kMsgRecordedKey, static_cast<WPARAM>(VK_ESCAPE), 0);
+                }
                 return CallNextHookEx(hotkeyHook_, nCode, wp, lp);
             }
 
@@ -1462,7 +1553,11 @@ void SettingsWindow::OpenDropdownForRow(const RowModel& row) {
     if (y + h > clientH - 10.0f) {
         y = dropdownAnchor_.top - h - 6.0f;
     }
-    if (y < 8.0f) y = 8.0f;
+    const float minY = kContentTopInset;
+    if (y < minY) y = minY;
+    if (y + h > clientH - 10.0f && clientH - 10.0f - h >= minY) {
+        y = clientH - 10.0f - h;
+    }
 
     dropdownPopupRect_ = D2D1::RectF(x, y, x + w, y + h);
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1588,7 +1683,8 @@ void SettingsWindow::HandleToggleClick(RowModel& row) {
             break;
     }
 
-    StartToggleAnim(row.id, newVal);
+    const bool animTarget = (row.id == ItemId::AutoStart) ? settings_.autoStart : newVal;
+    StartToggleAnim(row.id, animTarget);
     UpdateMemoryText();
     RebuildRows();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1640,11 +1736,15 @@ void SettingsWindow::HandleHotkeyKey(WPARAM vk, UINT mods) {
         SetHotkeyRecording(false, false);
         HotkeyConfig empty{0, 0};
         std::wstring msg;
-        if (callbacks_.onHotkeyChanged && callbacks_.onHotkeyChanged(empty, msg)) {
+        const bool ok = callbacks_.onHotkeyChanged ? callbacks_.onHotkeyChanged(empty, msg) : false;
+        if (ok) {
             settings_.hotkey = empty;
+            hotkeyError_ = false;
+            hotkeyStatusText_ = msg.empty() ? L"已清除快捷键" : msg;
+        } else {
+            hotkeyError_ = true;
+            hotkeyStatusText_ = msg.empty() ? L"清除快捷键失败" : msg;
         }
-        hotkeyError_ = false;
-        hotkeyStatusText_ = msg.empty() ? L"已清除快捷键" : msg;
         RebuildRows();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -1667,6 +1767,9 @@ void SettingsWindow::HandleHotkeyKey(WPARAM vk, UINT mods) {
         settings_.hotkey = candidate;
         hotkeyError_ = false;
         hotkeyStatusText_ = msg.empty() ? (L"快捷键已生效：" + FormatHotkeyText(candidate)) : msg;
+        if (IsSystemSensitiveHotkey(candidate)) {
+            hotkeyStatusText_ += L"（提示：与系统快捷键重叠，可能影响系统原功能）";
+        }
     } else {
         hotkeyError_ = true;
         hotkeyStatusText_ = msg.empty() ? L"此快捷键已被 Windows 或其他程序占用，请更换" : msg;
@@ -1795,6 +1898,14 @@ void SettingsWindow::ActivatePrimaryOfRow(RowModel& row) {
             break;
         default:
             break;
+    }
+}
+
+void SettingsWindow::MaybeApplySelfAppearanceThrottled() {
+    const uint64_t now = GetTickCount64();
+    if (now - lastDragBackdropMs_ >= 40) {
+        lastDragBackdropMs_ = now;
+        ApplySelfAppearance();
     }
 }
 
@@ -1992,7 +2103,11 @@ void SettingsWindow::OnMouseMove(int px, int py) {
     if (draggingSlider_) {
         for (auto& r : rows_) {
             if (r.id == draggingSliderId_) {
+                const int prevVal = r.sliderValue;
                 SetSliderFromPoint(r, x);
+                if (r.id == ItemId::Opacity && r.sliderValue != prevVal) {
+                    MaybeApplySelfAppearanceThrottled();
+                }
                 break;
             }
         }
@@ -2009,6 +2124,7 @@ void SettingsWindow::OnMouseMove(int px, int py) {
                 settings_.customAccentColor = HsvToRgb(customHue_, 0.78f, 0.92f);
                 settings_.accentColorMode = AccentColorMode::Custom;
                 NotifySettingsChanged();
+                MaybeApplySelfAppearanceThrottled();
                 for (auto& rr : rows_) {
                     if (rr.id == ItemId::AccentColorMode) {
                         rr.desc = L"当前自定义色 " + FormatHexColor(settings_.customAccentColor);
@@ -2193,9 +2309,13 @@ void SettingsWindow::OnLButtonDown(int px, int py, WPARAM /*keys*/) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
+        const bool onAnchor = PtIn(dropdownAnchor_, x, y);
         CloseDropdown();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
+        // Allow clicking titlebar / caption buttons (e.g. Close) on the very first click.
+        if (onAnchor || y >= kTitleBarH) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
     }
 
     if (recordingHotkey_) {
@@ -2356,6 +2476,7 @@ void SettingsWindow::OnLButtonUp(int px, int py) {
         draggingSlider_ = false;
         draggingSliderId_ = ItemId::None;
         draggingHue_ = -1;
+        lastDragBackdropMs_ = 0;
         draggingScrollbar_ = false;
         if (GetCapture() == hwnd_) ReleaseCapture();
         if (changed) {
@@ -2463,7 +2584,10 @@ void SettingsWindow::OnLButtonUp(int px, int py) {
 }
 
 void SettingsWindow::OnMouseWheel(int delta, int px, int py) {
-    if (!hwnd_ || dialogOpen_ || dropdownOpen_) return;
+    if (!hwnd_ || dialogOpen_) return;
+    if (dropdownOpen_) {
+        CloseDropdown();
+    }
     const float x = ToDip(px);
     const float y = ToDip(py);
 
@@ -2540,6 +2664,32 @@ void SettingsWindow::OnKeyDown(WPARAM vk, bool /*sysKey*/, UINT mods) {
             }
             return;
         }
+        if (row.kind == RowKind::Swatches && row.enabled) {
+            if (mods & MOD_SHIFT) {
+                const float deltaHue = (vk == VK_RIGHT) ? 5.0f : -5.0f;
+                customHue_ = std::clamp(customHue_ + deltaHue, 0.0f, 360.0f);
+                settings_.customAccentColor = HsvToRgb(customHue_, 0.78f, 0.92f);
+            } else {
+                int curIdx = -1;
+                for (int s = 0; s < 6; ++s) {
+                    if ((settings_.customAccentColor & 0xFFFFFFu) == kPresetAccents[s]) {
+                        curIdx = s;
+                        break;
+                    }
+                }
+                int nextIdx = 0;
+                if (curIdx < 0) nextIdx = (vk == VK_RIGHT) ? 0 : 5;
+                else nextIdx = (curIdx + ((vk == VK_RIGHT) ? 1 : -1) + 6) % 6;
+                settings_.customAccentColor = kPresetAccents[nextIdx];
+                customHue_ = RgbToHue(settings_.customAccentColor);
+            }
+            settings_.accentColorMode = AccentColorMode::Custom;
+            NotifySettingsChanged();
+            ApplySelfAppearance();
+            RebuildRows();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
     }
 
     if (vk == VK_TAB) {
@@ -2568,7 +2718,8 @@ void SettingsWindow::FocusAdjacentRow(int delta) {
     for (size_t i = 0; i < rows_.size(); ++i) {
         const auto k = rows_[i].kind;
         if (rows_[i].enabled && (k == RowKind::Toggle || k == RowKind::Dropdown ||
-            k == RowKind::Buttons || k == RowKind::Hotkey || k == RowKind::Slider)) {
+            k == RowKind::Buttons || k == RowKind::Hotkey || k == RowKind::Slider ||
+            k == RowKind::Swatches)) {
             focusable.push_back(static_cast<int>(i));
         }
     }

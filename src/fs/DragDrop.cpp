@@ -293,6 +293,14 @@ void BoxDropTarget::SetDropAction(DropAction action) {
     dropAction_ = action;
 }
 
+void BoxDropTarget::SetDropResultCallback(DropResultCallback onDropResult) {
+    onDropResult_ = std::move(onDropResult);
+}
+
+void BoxDropTarget::SetBlurBlockCallback(BlurBlockCallback onBlurBlock) {
+    onBlurBlock_ = std::move(onBlurBlock);
+}
+
 IFACEMETHODIMP BoxDropTarget::QueryInterface(REFIID riid, void** ppv) {
     if (!ppv) {
         return E_POINTER;
@@ -380,14 +388,16 @@ IFACEMETHODIMP BoxDropTarget::DragEnter(
     draggedPaths_ = ExtractDropPaths(pDataObj);
     hasFiles_ = !draggedPaths_.empty();
     if (!hasFiles_) {
+        sameDirBlocked_ = false;
         *pdwEffect = DROPEFFECT_NONE;
         NotifyHover(false, DROPEFFECT_NONE);
         return S_OK;
     }
 
     DWORD effect = ResolveStandardDropEffect(grfKeyState, *pdwEffect, draggedPaths_, destDir_, dropAction_);
+    sameDirBlocked_ = (effect == DROPEFFECT_NONE) && AreAllPathsInDirectory(draggedPaths_, destDir_);
     *pdwEffect = effect;
-    NotifyHover(effect != DROPEFFECT_NONE, effect);
+    NotifyHover(effect != DROPEFFECT_NONE || sameDirBlocked_, effect);
     return S_OK;
 }
 
@@ -401,20 +411,23 @@ IFACEMETHODIMP BoxDropTarget::DragOver(
     }
 
     if (!hasFiles_) {
+        sameDirBlocked_ = false;
         *pdwEffect = DROPEFFECT_NONE;
         NotifyHover(false, DROPEFFECT_NONE);
         return S_OK;
     }
 
     DWORD effect = ResolveStandardDropEffect(grfKeyState, *pdwEffect, draggedPaths_, destDir_, dropAction_);
+    sameDirBlocked_ = (effect == DROPEFFECT_NONE) && AreAllPathsInDirectory(draggedPaths_, destDir_);
     *pdwEffect = effect;
-    NotifyHover(effect != DROPEFFECT_NONE, effect);
+    NotifyHover(effect != DROPEFFECT_NONE || sameDirBlocked_, effect);
     return S_OK;
 }
 
 IFACEMETHODIMP BoxDropTarget::DragLeave() {
     draggedPaths_.clear();
     hasFiles_ = false;
+    sameDirBlocked_ = false;
     NotifyHover(false, DROPEFFECT_NONE);
     return S_OK;
 }
@@ -436,6 +449,7 @@ IFACEMETHODIMP BoxDropTarget::Drop(
 
     draggedPaths_.clear();
     hasFiles_ = false;
+    sameDirBlocked_ = false;
     NotifyHover(false, DROPEFFECT_NONE);
 
     if (paths.empty()) {
@@ -446,27 +460,46 @@ IFACEMETHODIMP BoxDropTarget::Drop(
     DWORD effect = ResolveStandardDropEffect(grfKeyState, *pdwEffect, paths, destDir_, dropAction_);
     *pdwEffect = effect;
     if (effect == DROPEFFECT_NONE) {
+        if (AreAllPathsInDirectory(paths, destDir_) && onDropResult_) {
+            onDropResult_(FileOpResult::NoOp);
+        }
         return S_OK;
     }
 
-    bool ok = false;
+    struct ScopedBlurNotify {
+        BlurBlockCallback* cb = nullptr;
+        explicit ScopedBlurNotify(BlurBlockCallback* c) : cb(c) {
+            if (cb && *cb) (*cb)(true);
+        }
+        ~ScopedBlurNotify() {
+            if (cb && *cb) (*cb)(false);
+        }
+    } blurGuard(&onBlurBlock_);
+
+    FileOpResult result = FileOpResult::Failed;
     if (effect == DROPEFFECT_LINK) {
-        ok = true;
+        bool ok = true;
         for (const auto& p : paths) {
             if (!CreateShortcut(p, destDir_)) {
                 ok = false;
             }
         }
+        result = ok ? FileOpResult::Succeeded : FileOpResult::Failed;
     } else if (effect == DROPEFFECT_MOVE) {
-        ok = TransferFiles(ownerHwnd_, paths, destDir_, true);
+        result = TransferFilesEx(ownerHwnd_, paths, destDir_, true);
     } else if (effect == DROPEFFECT_COPY) {
-        ok = TransferFiles(ownerHwnd_, paths, destDir_, false);
+        result = TransferFilesEx(ownerHwnd_, paths, destDir_, false);
     }
 
-    if (ok && onDropped_) {
-        onDropped_(effect);
-    } else if (!ok) {
+    if (result == FileOpResult::Succeeded) {
+        if (onDropped_) {
+            onDropped_(effect);
+        }
+    } else {
         *pdwEffect = DROPEFFECT_NONE;
+    }
+    if (onDropResult_) {
+        onDropResult_(result);
     }
 
     return S_OK;

@@ -21,6 +21,13 @@ constexpr wchar_t kMenuClassName[] = L"DeskBoxLite_FluentMenuWndClass";
 constexpr UINT_PTR kTimerSubmenuOpen = 9101;
 constexpr UINT_PTR kTimerSubmenuClose = 9102;
 constexpr int kMaxRtRecreateRetries = 3;
+constexpr DWORD kSubmenuOpenDelayMs = 180;
+constexpr DWORD kSubmenuOpenSafeDelayMs = 300;
+constexpr DWORD kSubmenuCloseDelayMs = 220;
+constexpr DWORD kSubmenuCloseSafeDelayMs = 360;
+constexpr DWORD kSafeTriangleMaxMs = 600;
+constexpr DWORD kPairedUpDrainTimeoutMs = 150;
+constexpr float kScrollStepDip = 32.0f;
 
 std::atomic<int> g_activeMenuSessions{0};
 
@@ -46,6 +53,94 @@ bool IsMouseClickMessage(UINT message) {
         default:
             return false;
     }
+}
+
+UINT PairedButtonUpMessage(UINT downMsg) {
+    switch (downMsg) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:   return WM_LBUTTONUP;
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:   return WM_RBUTTONUP;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:   return WM_MBUTTONUP;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONDBLCLK:   return WM_XBUTTONUP;
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK: return WM_NCLBUTTONUP;
+        case WM_NCRBUTTONDOWN:
+        case WM_NCRBUTTONDBLCLK: return WM_NCRBUTTONUP;
+        case WM_NCMBUTTONDOWN:
+        case WM_NCMBUTTONDBLCLK: return WM_NCMBUTTONUP;
+        case WM_NCXBUTTONDOWN:
+        case WM_NCXBUTTONDBLCLK: return WM_NCXBUTTONUP;
+        default:                 return 0;
+    }
+}
+
+int VirtualKeyForButtonMsg(UINT msg) {
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK: return VK_LBUTTON;
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
+        case WM_NCRBUTTONDOWN:
+        case WM_NCRBUTTONDBLCLK: return VK_RBUTTON;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:
+        case WM_NCMBUTTONDOWN:
+        case WM_NCMBUTTONDBLCLK: return VK_MBUTTON;
+        default:                 return 0;
+    }
+}
+
+void DrainPairedButtonUp(HWND targetHwnd, UINT downMsg) {
+    const UINT upMsg = PairedButtonUpMessage(downMsg);
+    if (upMsg == 0 || !targetHwnd) return;
+
+    // Immediately strip any already-queued paired UP message.
+    MSG m{};
+    if (PeekMessageW(&m, targetHwnd, upMsg, upMsg, PM_REMOVE)) {
+        return;
+    }
+
+    const int vk = VirtualKeyForButtonMsg(downMsg);
+    if (vk == 0 || (GetAsyncKeyState(vk) & 0x8000) == 0) {
+        return;
+    }
+
+    // Wait briefly (bounded) while the button is still held so quick clicks don't leak a stray UP.
+    const ULONGLONG deadline = GetTickCount64() + kPairedUpDrainTimeoutMs;
+    while (GetTickCount64() < deadline) {
+        if (PeekMessageW(&m, targetHwnd, upMsg, upMsg, PM_REMOVE)) {
+            return;
+        }
+        if ((GetAsyncKeyState(vk) & 0x8000) == 0) {
+            // Button released; wait one tiny tick for the queued UP to arrive.
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 12, QS_MOUSEBUTTON);
+            while (PeekMessageW(&m, targetHwnd, upMsg, upMsg, PM_REMOVE)) {}
+            return;
+        }
+        const ULONGLONG now = GetTickCount64();
+        const DWORD waitMs = (now < deadline) ? static_cast<DWORD>(std::min<ULONGLONG>(15, deadline - now)) : 0;
+        if (waitMs > 0) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_MOUSEBUTTON);
+        }
+    }
+}
+
+bool IsPointInTriangle(POINT p, POINT a, POINT b, POINT c) {
+    auto sign = [](POINT p1, POINT p2, POINT p3) -> double {
+        return static_cast<double>(p1.x - p3.x) * static_cast<double>(p2.y - p3.y) -
+               static_cast<double>(p2.x - p3.x) * static_cast<double>(p1.y - p3.y);
+    };
+    const double d1 = sign(p, a, b);
+    const double d2 = sign(p, b, c);
+    const double d3 = sign(p, c, a);
+    const bool hasNeg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    const bool hasPos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    return !(hasNeg && hasPos);
 }
 
 constexpr float kMenuPadX = 5.0f;
@@ -134,6 +229,8 @@ bool RegisterMenuClass(HINSTANCE hInst) {
 
 struct MenuSession {
     bool active = true;
+    bool altPressedDown = false;
+    bool altChordUsed = false;
     UINT chosenCmd = 0;
     FluentMenuOptions options{};
     SharedD2D* d2d = nullptr;
@@ -148,6 +245,7 @@ struct MenuSession {
     IDWriteTextFormat* fmtSmallIcon = nullptr;
 
     void DestroyAllPopups();
+    MenuPopup* FindPopupByHwnd(HWND h) const;
 
     ~MenuSession() {
         DestroyAllPopups();
@@ -209,12 +307,18 @@ struct MenuPopup {
     UINT dpi = 96;
     float widthDip = kMinMenuW;
     float heightDip = 40.0f;
+    float contentHeightDip = 40.0f;
+    float scrollOffsetDip = 0.0f;
+    float maxScrollDip = 0.0f;
     std::vector<D2D1_RECT_F> itemRects;
     std::vector<float> hintWidths;
     int hoverIndex = -1;
     int pendingSubIndex = -1;
     int openSubIndex = -1;
     bool trackingMouse = false;
+    bool hasSubmenuAnchor = false;
+    POINT submenuAnchorScreen{};
+    ULONGLONG submenuAnchorTick = 0;
     int rtRecreateRetries = 0;
 
     ID2D1HwndRenderTarget* rt = nullptr;
@@ -294,13 +398,55 @@ struct MenuPopup {
             itemRects.push_back(D2D1::RectF(kMenuPadX, y, widthDip - kMenuPadX, y + h));
             y += h;
         }
-        heightDip = y + kMenuPadY;
+        contentHeightDip = y + kMenuPadY;
+        heightDip = contentHeightDip;
+        scrollOffsetDip = 0.0f;
+        maxScrollDip = 0.0f;
+    }
+
+    void ApplyMaxHeightDip(float maxH) {
+        if (maxH > 0.0f && contentHeightDip > maxH) {
+            heightDip = std::max(kMenuPadY * 2.0f + kRowH, maxH);
+            maxScrollDip = std::max(0.0f, contentHeightDip - heightDip);
+            scrollOffsetDip = std::clamp(scrollOffsetDip, 0.0f, maxScrollDip);
+        } else {
+            heightDip = contentHeightDip;
+            maxScrollDip = 0.0f;
+            scrollOffsetDip = 0.0f;
+        }
+    }
+
+    void ScrollByDip(float deltaDip) {
+        if (maxScrollDip <= 0.0f) return;
+        const float next = std::clamp(scrollOffsetDip + deltaDip, 0.0f, maxScrollDip);
+        if (std::abs(next - scrollOffsetDip) > 0.1f) {
+            scrollOffsetDip = next;
+            if (hwnd && IsWindow(hwnd)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+    }
+
+    void EnsureItemVisible(int index) {
+        if (maxScrollDip <= 0.0f || index < 0 || index >= static_cast<int>(itemRects.size())) return;
+        const auto& r = itemRects[static_cast<size_t>(index)];
+        const float viewTop = scrollOffsetDip + kMenuPadY;
+        const float viewBottom = scrollOffsetDip + heightDip - kMenuPadY;
+        if (r.top < viewTop) {
+            scrollOffsetDip = std::clamp(r.top - kMenuPadY, 0.0f, maxScrollDip);
+        } else if (r.bottom > viewBottom) {
+            scrollOffsetDip = std::clamp(r.bottom - heightDip + kMenuPadY, 0.0f, maxScrollDip);
+        }
     }
 
     int HitTest(POINT clientPt) const {
         if (!items) return -1;
         float dx = ToDip(clientPt.x);
-        float dy = ToDip(clientPt.y);
+        float rawDy = ToDip(clientPt.y);
+        if (rawDy < kMenuPadY || rawDy > heightDip - kMenuPadY) {
+            return -1;
+        }
+        float dy = rawDy + scrollOffsetDip;
         for (size_t i = 0; i < itemRects.size(); ++i) {
             if ((*items)[i].separator) continue;
             const auto& r = itemRects[i];
@@ -410,9 +556,22 @@ struct MenuPopup {
             ? MakeAccentTint(accentRgb, true, 0.98f)
             : RgbColor(accentRgb, 0.98f);
 
+        const bool useScrollClip = (maxScrollDip > 0.0f);
+        if (useScrollClip) {
+            rt->PushAxisAlignedClip(
+                D2D1::RectF(0.0f, kMenuPadY, widthDip, heightDip - kMenuPadY),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
         for (size_t i = 0; i < items->size(); ++i) {
             const auto& it = (*items)[i];
-            const auto& r = itemRects[i];
+            const auto& rawR = itemRects[i];
+            const D2D1_RECT_F r = D2D1::RectF(
+                rawR.left, rawR.top - scrollOffsetDip,
+                rawR.right, rawR.bottom - scrollOffsetDip);
+            if (r.bottom < 0.0f || r.top > heightDip) {
+                continue;
+            }
             if (it.separator) {
                 const float midY = std::floor((r.top + r.bottom) * 0.5f) + 0.5f;
                 brush->SetColor(sepColor);
@@ -488,6 +647,21 @@ struct MenuPopup {
             }
         }
 
+        if (useScrollClip) {
+            rt->PopAxisAlignedClip();
+            // Subtle overflow scroll indicator chevrons at top/bottom edge.
+            if (scrollOffsetDip > 0.5f) {
+                const D2D1_RECT_F topInd = D2D1::RectF(0.0f, 1.0f, widthDip, kMenuPadY + 6.0f);
+                brush->SetColor(mutedColor);
+                rt->DrawTextW(L"\uE70E", 1, session->fmtSmallIcon, topInd, brush);
+            }
+            if (scrollOffsetDip < maxScrollDip - 0.5f) {
+                const D2D1_RECT_F botInd = D2D1::RectF(0.0f, heightDip - kMenuPadY - 6.0f, widthDip, heightDip - 1.0f);
+                brush->SetColor(mutedColor);
+                rt->DrawTextW(L"\uE70D", 1, session->fmtSmallIcon, botInd, brush);
+            }
+        }
+
         // Single crisp outer hairline border + top specular highlight
         const D2D1_RECT_F borderRc = D2D1::RectF(0.5f, 0.5f, widthDip - 0.5f, heightDip - 0.5f);
         brush->SetColor(pal.border);
@@ -514,8 +688,10 @@ struct MenuPopup {
     void CloseChildSubmenus();
     void OpenSubmenuAt(int index);
     void MoveHover(int delta);
+    void MoveToEdge(bool first);
     void ActivateIndex(int index);
     void SetHover(int index);
+    bool IsCursorMovingTowardSubmenu(POINT curScreenPt) const;
 };
 
 void MenuSession::DestroyAllPopups() {
@@ -526,12 +702,16 @@ void MenuSession::DestroyAllPopups() {
     }
 }
 
-bool MenuSession::IsMenuHwnd(HWND h) const {
-    if (!h) return false;
-    for (const auto* p : popups) {
-        if (p && p->hwnd == h) return true;
+MenuPopup* MenuSession::FindPopupByHwnd(HWND h) const {
+    if (!h) return nullptr;
+    for (auto* p : popups) {
+        if (p && p->hwnd == h) return p;
     }
-    return false;
+    return nullptr;
+}
+
+bool MenuSession::IsMenuHwnd(HWND h) const {
+    return FindPopupByHwnd(h) != nullptr;
 }
 
 MenuPopup* CreateMenuPopup(
@@ -551,9 +731,16 @@ void MenuPopup::CloseChildSubmenus() {
     }
     openSubIndex = -1;
     pendingSubIndex = -1;
+    hasSubmenuAnchor = false;
     if (hwnd) {
         KillTimer(hwnd, kTimerSubmenuOpen);
         KillTimer(hwnd, kTimerSubmenuClose);
+        // Clear stale hover highlight if cursor is no longer inside this popup window.
+        POINT cur{};
+        RECT wrc{};
+        if (!trackingMouse || (GetCursorPos(&cur) && GetWindowRect(hwnd, &wrc) && !PtInRect(&wrc, cur))) {
+            hoverIndex = -1;
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 }
@@ -568,12 +755,12 @@ void MenuPopup::OpenSubmenuAt(int index) {
 
     RECT itemWinRc{};
     GetWindowRect(hwnd, &itemWinRc);
-    const auto& r = itemRects[index];
+    const auto& r = itemRects[static_cast<size_t>(index)];
     RECT parentItemScreen{
         itemWinRc.left + ToPx(r.left),
-        itemWinRc.top + ToPx(r.top),
+        itemWinRc.top + ToPx(r.top - scrollOffsetDip),
         itemWinRc.left + ToPx(r.right),
-        itemWinRc.top + ToPx(r.bottom)
+        itemWinRc.top + ToPx(r.bottom - scrollOffsetDip)
     };
     POINT pt{ parentItemScreen.right - ToPx(kSubmenuOverlap), parentItemScreen.top - ToPx(kMenuPadY) };
 
@@ -581,8 +768,37 @@ void MenuPopup::OpenSubmenuAt(int index) {
     if (sub) {
         session->popups.push_back(sub);
         openSubIndex = index;
+        if (GetCursorPos(&submenuAnchorScreen)) {
+            hasSubmenuAnchor = true;
+            submenuAnchorTick = GetTickCount64();
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+}
+
+bool MenuPopup::IsCursorMovingTowardSubmenu(POINT curScreenPt) const {
+    if (!session || openSubIndex < 0 || !hasSubmenuAnchor || !hwnd) return false;
+    if (static_cast<int>(session->popups.size()) <= depth + 1) return false;
+    if ((GetTickCount64() - submenuAnchorTick) > kSafeTriangleMaxMs) return false;
+
+    MenuPopup* child = session->popups[static_cast<size_t>(depth + 1)];
+    if (!child || !child->hwnd || !IsWindow(child->hwnd)) return false;
+
+    RECT parentRc{};
+    RECT childRc{};
+    if (!GetWindowRect(hwnd, &parentRc) || !GetWindowRect(child->hwnd, &childRc)) return false;
+
+    const int pad = ToPx(12.0f);
+    POINT topCorner{};
+    POINT botCorner{};
+    if (childRc.left >= parentRc.left) {
+        topCorner = POINT{ childRc.left, childRc.top - pad };
+        botCorner = POINT{ childRc.left, childRc.bottom + pad };
+    } else {
+        topCorner = POINT{ childRc.right, childRc.top - pad };
+        botCorner = POINT{ childRc.right, childRc.bottom + pad };
+    }
+    return IsPointInTriangle(curScreenPt, submenuAnchorScreen, topCorner, botCorner);
 }
 
 void MenuPopup::MoveHover(int delta) {
@@ -595,9 +811,32 @@ void MenuPopup::MoveHover(int delta) {
         } else {
             idx = (idx + delta + n) % n;
         }
-        if (!(*items)[idx].separator && (*items)[idx].enabled) {
+        if (!(*items)[static_cast<size_t>(idx)].separator && (*items)[static_cast<size_t>(idx)].enabled) {
             SetHover(idx);
+            EnsureItemVisible(idx);
             break;
+        }
+    }
+}
+
+void MenuPopup::MoveToEdge(bool first) {
+    if (!items || items->empty()) return;
+    const int n = static_cast<int>(items->size());
+    if (first) {
+        for (int i = 0; i < n; ++i) {
+            if (!(*items)[static_cast<size_t>(i)].separator && (*items)[static_cast<size_t>(i)].enabled) {
+                SetHover(i);
+                EnsureItemVisible(i);
+                return;
+            }
+        }
+    } else {
+        for (int i = n - 1; i >= 0; --i) {
+            if (!(*items)[static_cast<size_t>(i)].separator && (*items)[static_cast<size_t>(i)].enabled) {
+                SetHover(i);
+                EnsureItemVisible(i);
+                return;
+            }
         }
     }
 }
@@ -621,24 +860,47 @@ void MenuPopup::ActivateIndex(int index) {
 }
 
 void MenuPopup::SetHover(int index) {
-    if (hoverIndex == index) return;
+    POINT curScreen{};
+    const bool hasCur = (GetCursorPos(&curScreen) != FALSE);
+    const bool inSafeTri = (openSubIndex >= 0 && hasCur && IsCursorMovingTowardSubmenu(curScreen));
+
+    if (hoverIndex == index) {
+        if (index == openSubIndex && hasCur) {
+            submenuAnchorScreen = curScreen;
+            hasSubmenuAnchor = true;
+            submenuAnchorTick = GetTickCount64();
+        }
+        return;
+    }
+
     hoverIndex = index;
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
 
     if (!session || !items) return;
-    if (index >= 0 && index < static_cast<int>(items->size()) &&
-        !(*items)[index].submenu.empty() && (*items)[index].enabled) {
-        if (openSubIndex != index) {
-            pendingSubIndex = index;
-            KillTimer(hwnd, kTimerSubmenuClose);
-            SetTimer(hwnd, kTimerSubmenuOpen, 180, nullptr);
+    if (index == openSubIndex) {
+        KillTimer(hwnd, kTimerSubmenuOpen);
+        KillTimer(hwnd, kTimerSubmenuClose);
+        pendingSubIndex = -1;
+        if (hasCur) {
+            submenuAnchorScreen = curScreen;
+            hasSubmenuAnchor = true;
+            submenuAnchorTick = GetTickCount64();
         }
-    } else if (openSubIndex >= 0 && openSubIndex != index) {
+        return;
+    }
+
+    if (index >= 0 && index < static_cast<int>(items->size()) &&
+        !(*items)[static_cast<size_t>(index)].submenu.empty() && (*items)[static_cast<size_t>(index)].enabled) {
+        pendingSubIndex = index;
+        KillTimer(hwnd, kTimerSubmenuClose);
+        SetTimer(hwnd, kTimerSubmenuOpen, inSafeTri ? kSubmenuOpenSafeDelayMs : kSubmenuOpenDelayMs, nullptr);
+    } else if (openSubIndex >= 0) {
         KillTimer(hwnd, kTimerSubmenuOpen);
         pendingSubIndex = -1;
-        SetTimer(hwnd, kTimerSubmenuClose, 220, nullptr);
+        SetTimer(hwnd, kTimerSubmenuClose, inSafeTri ? kSubmenuCloseSafeDelayMs : kSubmenuCloseDelayMs, nullptr);
     } else {
         KillTimer(hwnd, kTimerSubmenuOpen);
+        KillTimer(hwnd, kTimerSubmenuClose);
         pendingSubIndex = -1;
     }
 }
@@ -691,6 +953,19 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Never activate menu items on right-button release (avoids accidental destructive actions).
             return 0;
 
+        case WM_MOUSEWHEEL: {
+            const short delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (self->maxScrollDip > 0.0f && delta != 0) {
+                const float notches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
+                self->ScrollByDip(-notches * kScrollStepDip * 2.0f);
+                POINT cur{};
+                if (GetCursorPos(&cur) && ScreenToClient(hwnd, &cur)) {
+                    self->SetHover(self->HitTest(cur));
+                }
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wp == kTimerSubmenuOpen) {
                 KillTimer(hwnd, kTimerSubmenuOpen);
@@ -702,22 +977,44 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kTimerSubmenuClose) {
                 KillTimer(hwnd, kTimerSubmenuClose);
                 if (self->openSubIndex >= 0 && self->hoverIndex != self->openSubIndex) {
-                    // Keep submenu open if cursor moved into a child submenu window.
+                    // Keep submenu open if cursor moved into a child submenu window or is crossing the safe triangle.
                     POINT cur{};
                     GetCursorPos(&cur);
                     HWND hit = WindowFromPoint(cur);
-                    if (!hit || hit == hwnd || !self->session->IsMenuHwnd(hit)) {
-                        self->CloseChildSubmenus();
+                    if (hit && hit != hwnd && self->session->IsMenuHwnd(hit)) {
+                        return 0;
                     }
+                    if (self->IsCursorMovingTowardSubmenu(cur)) {
+                        SetTimer(hwnd, kTimerSubmenuClose, 120, nullptr);
+                        return 0;
+                    }
+                    self->CloseChildSubmenus();
                 }
                 return 0;
             }
             break;
 
         case WM_SYSKEYDOWN:
-            if (wp == VK_MENU || wp == VK_F10) {
+            if (wp == VK_F10) {
                 self->session->active = false;
                 return 0;
+            }
+            if (wp == VK_MENU) {
+                self->session->altPressedDown = true;
+                self->session->altChordUsed = false;
+                return 0;
+            }
+            break;
+
+        case WM_SYSKEYUP:
+            if (wp == VK_MENU) {
+                const bool closeOnTap = self->session->altPressedDown && !self->session->altChordUsed;
+                self->session->altPressedDown = false;
+                self->session->altChordUsed = false;
+                if (closeOnTap) {
+                    self->session->active = false;
+                    return 0;
+                }
             }
             break;
 
@@ -738,6 +1035,14 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     self->session->active = false;
                 }
+                return 0;
+            }
+            if (wp == VK_HOME) {
+                leaf->MoveToEdge(true);
+                return 0;
+            }
+            if (wp == VK_END) {
+                leaf->MoveToEdge(false);
                 return 0;
             }
             if (wp == VK_DOWN) {
@@ -838,9 +1143,12 @@ MenuPopup* CreateMenuPopup(
     }
 
     popup->ComputeLayout();
+    const int edgePad = popup->ToPx(6.0f);
+    const int maxWorkHPx = std::max<int>(popup->ToPx(kRowH + kMenuPadY * 2.0f),
+                                         (mi.rcWork.bottom - mi.rcWork.top) - edgePad * 2);
+    popup->ApplyMaxHeightDip(popup->ToDip(maxWorkHPx));
     const int wPx = popup->ToPx(popup->widthDip);
     const int hPx = popup->ToPx(popup->heightDip);
-    const int edgePad = popup->ToPx(6.0f);
 
     int x = anchorPt.x;
     int y = alignBottom ? (anchorPt.y - hPx) : anchorPt.y;
@@ -933,19 +1241,61 @@ UINT ShowFluentPopupMenu(
             if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
             break;
         }
-        // Dismiss on Alt / F10 / system menu key.
-        if ((msg.message == WM_SYSKEYDOWN &&
-             (msg.wParam == VK_MENU || msg.wParam == VK_F10)) ||
-            (msg.message == WM_KEYDOWN && msg.wParam == VK_F10) ||
-            (msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0u) == SC_KEYMENU)) {
+        // Handle F10 / SC_KEYMENU immediately; allow Alt+Tab and other Alt chords to pass through cleanly.
+        if ((msg.message == WM_KEYDOWN && msg.wParam == VK_F10) ||
+            (msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0u) == static_cast<WPARAM>(SC_KEYMENU))) {
             session.active = false;
             session.DestroyAllPopups();
             break;
+        }
+        if (msg.message == WM_SYSKEYDOWN) {
+            if (msg.wParam == VK_F10) {
+                session.active = false;
+                session.DestroyAllPopups();
+                break;
+            }
+            if (msg.wParam == VK_MENU) {
+                if ((msg.lParam & (1 << 30)) == 0) {
+                    session.altPressedDown = true;
+                    session.altChordUsed = false;
+                }
+                continue;
+            }
+            // Alt chord (e.g. Alt+Tab, Alt+F4): dismiss menu and forward message to system.
+            if (session.altPressedDown || (msg.lParam & (1 << 29)) != 0) {
+                session.altChordUsed = true;
+                session.active = false;
+                session.DestroyAllPopups();
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                break;
+            }
+        }
+        if (msg.message == WM_SYSKEYUP && msg.wParam == VK_MENU) {
+            const bool closeOnTap = session.altPressedDown && !session.altChordUsed;
+            session.altPressedDown = false;
+            session.altChordUsed = false;
+            if (closeOnTap) {
+                session.active = false;
+                session.DestroyAllPopups();
+                break;
+            }
+            continue;
+        }
+        // Forward wheel events to the menu popup under the cursor; swallow wheel outside menu windows.
+        if (msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL) {
+            POINT pt{ GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam) };
+            HWND hit = WindowFromPoint(pt);
+            if (MenuPopup* target = session.FindPopupByHwnd(hit)) {
+                SendMessageW(target->hwnd, msg.message, msg.wParam, msg.lParam);
+            }
+            continue;
         }
         // Forward navigation/activation/escape keys to the root popup even if focus sits on a child/owner.
         if (msg.message == WM_KEYDOWN &&
             (msg.wParam == VK_UP || msg.wParam == VK_DOWN ||
              msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT ||
+             msg.wParam == VK_HOME || msg.wParam == VK_END ||
              msg.wParam == VK_RETURN || msg.wParam == VK_SPACE ||
              msg.wParam == VK_ESCAPE)) {
             if (!session.popups.empty() && session.popups.front()->hwnd &&
@@ -954,11 +1304,14 @@ UINT ShowFluentPopupMenu(
             }
             continue;
         }
-        // Dismiss and destroy all popups before returning, swallowing the outside click
-        // so clicking a header button/item closes the menu cleanly instead of nesting a second menu loop.
+        // Dismiss and destroy all popups before returning, swallowing the outside click AND
+        // its paired BUTTONUP so clicking a header button/tray/other window never causes half-clicks.
         if (IsMouseClickMessage(msg.message) && !session.IsMenuHwnd(msg.hwnd)) {
+            const HWND clickedHwnd = msg.hwnd;
+            const UINT clickedMsg = msg.message;
             session.active = false;
             session.DestroyAllPopups();
+            DrainPairedButtonUp(clickedHwnd, clickedMsg);
             break;
         }
         TranslateMessage(&msg);

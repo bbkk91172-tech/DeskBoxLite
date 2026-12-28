@@ -1177,6 +1177,12 @@ void TestDesktopDoubleClickStateMachine() {
     // Wrap-around uint32_t timestamps still work safely
     EXPECT(!sm.Process(50, 50, 0xFFFFFF00u, true));
     EXPECT(sm.Process(50, 50, 0x00000050u, true));
+
+    // UpdateMetrics dynamically adjusts interval and DPI-scaled tolerance
+    sm.UpdateMetrics(200, 12, 12);
+    EXPECT(!sm.Process(100, 100, 5000, true));
+    EXPECT(!sm.Process(105, 105, 5250, true)); // 250ms > 200ms => does not trigger, resets first click
+    EXPECT(sm.Process(110, 110, 5400, true));  // delta=5 <= 6 and elapsed=150 <= 200 => triggers
 }
 
 void TestTaskbarAndShortcutDisplayHelpers() {
@@ -1225,6 +1231,11 @@ void TestTaskbarAndShortcutDisplayHelpers() {
     EXPECT(!dbl::fs::IsRecycleBinShortcutSpec(L"C:\\Windows\\explorer.exe", L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
     EXPECT(!dbl::fs::IsRecycleBinShortcutSpec(L"C:\\Windows\\explorer.exe", L"shell:::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}"));
     EXPECT(!dbl::fs::IsRecycleBinShortcutSpec(L"", L""));
+
+    // AreAllPathsInDirectory pure path checks
+    EXPECT(dbl::fs::AreAllPathsInDirectory({L"C:\\Docs\\a.txt", L"C:\\docs\\b.pdf"}, L"C:\\Docs"));
+    EXPECT(!dbl::fs::AreAllPathsInDirectory({L"C:\\Docs\\a.txt", L"D:\\Other\\b.pdf"}, L"C:\\Docs"));
+    EXPECT(!dbl::fs::AreAllPathsInDirectory({}, L"C:\\Docs"));
 }
 
 void TestRaiseWindowGroup() {
@@ -1285,7 +1296,9 @@ void TestRaiseWindowGroup() {
     EXPECT(!dbl::win::IsWindowAboveTaskbar(b0));
     EXPECT(!dbl::win::IsWindowAboveTaskbar(b1));
 
-    // Place boxes directly underneath `app` (simulating newly opened Explorer folder window)
+    // Place boxes directly underneath `app` (simulating newly opened Explorer/app window from QuickReveal)
+    SetWindowPos(b0, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(b1, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     dbl::win::PlaceWindowGroupBelow(group, app);
     EXPECT(!dbl::win::AreWindowsSplitByOtherWindow(group));
     EXPECT(!dbl::win::IsWindowTopMost(b0));
@@ -1293,6 +1306,29 @@ void TestRaiseWindowGroup() {
     EXPECT(dbl::win::AreWindowsBelowAnchor(group, app));
     EXPECT(rankOf(app) < rankOf(b0));
     EXPECT(rankOf(b0) < rankOf(b1));
+
+    // Verify reversed order (b1 first, b0 second) also stays unsplit directly below `app`
+    SetWindowPos(b0, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(b1, app, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    dbl::win::PlaceWindowGroupBelow({b1, b0}, app);
+    EXPECT(!dbl::win::AreWindowsSplitByOtherWindow(group));
+    EXPECT(!dbl::win::IsWindowTopMost(b0));
+    EXPECT(!dbl::win::IsWindowTopMost(b1));
+    EXPECT(dbl::win::AreWindowsBelowAnchor(group, app));
+    EXPECT(rankOf(app) < rankOf(b1));
+    EXPECT(rankOf(b1) < rankOf(b0));
+
+    // Monitor filter and guest window placement above QuickReveal group
+    const auto sameMon = dbl::win::FilterWindowsOnMonitor(group, b0);
+    EXPECT(sameMon.size() == 2);
+    dbl::win::RaiseWindowGroup(group, b0, true, false);
+    dbl::win::PlaceWindowAboveGroup(app, group, true);
+    EXPECT(dbl::win::IsWindowTopMost(app));
+    EXPECT(!dbl::win::IsWindowAboveTaskbar(app));
+    EXPECT(rankOf(app) < rankOf(b0));
+    EXPECT(rankOf(app) < rankOf(b1));
+    dbl::win::EnsureTopMostBelowTaskbar(app, false);
+    EXPECT(!dbl::win::IsWindowTopMost(app));
 
     DestroyWindow(b1);
     DestroyWindow(b0);

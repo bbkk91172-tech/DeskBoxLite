@@ -49,6 +49,7 @@ public:
     void SetIcon(HICON icon, bool takeOwnership);
     HICON GetIcon() const { return trayIcon_; }
     void ShowBalloon(const std::wstring& title, const std::wstring& message, bool isWarning = false);
+    void SetOnTrayRightClickCancel(std::function<void()> cb);
 
     HWND GetHostHwnd() const;
 
@@ -74,6 +75,7 @@ private:
     HotkeyConfig currentHotkey_{};
     std::wstring tooltip_;
     Callbacks callbacks_;
+    std::function<void()> onTrayRightClickCancel_;
 };
 
 } // namespace dbl::win

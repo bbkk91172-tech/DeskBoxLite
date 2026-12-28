@@ -63,6 +63,16 @@ void SyncShowDesktopZOrder(const std::vector<HWND>& restingWindows);
 // Used to prevent "sandwich" Z-order states where one box sits above an app and another sits below.
 bool AreWindowsSplitByOtherWindow(const std::vector<HWND>& windows);
 
+// Filters hwnds to those residing on the same monitor as referenceHwnd (MONITOR_DEFAULTTONEAREST).
+std::vector<HWND> FilterWindowsOnMonitor(const std::vector<HWND>& hwnds, HWND referenceHwnd);
+
+// Ensures a topmost auxiliary/guest window (e.g. SettingsWindow during QuickReveal) sits cleanly
+// above groupHwnds while remaining strictly below the lowest taskbar/tray window.
+void PlaceWindowAboveGroup(HWND guestHwnd, const std::vector<HWND>& groupHwnds, bool topmost);
+
+// Promotes or demotes a single window's WS_EX_TOPMOST state strictly below the taskbar.
+void EnsureTopMostBelowTaskbar(HWND hwnd, bool makeTopMost);
+
 // Returns the work area of the monitor nearest to rc (falls back to primary work area).
 RECT GetMonitorWorkAreaForRect(const RECT& rc);
 

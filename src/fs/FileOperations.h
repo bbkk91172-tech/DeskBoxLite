@@ -49,7 +49,15 @@ std::vector<int> ApplyCustomReorder(
 bool OpenEntry(HWND owner, const std::wstring& path);
 bool OpenInExplorer(const std::wstring& path, bool selectItem = false);
 
+enum class FileOpResult {
+    Succeeded,
+    Cancelled,
+    NoOp,
+    Failed
+};
+
 bool DeleteToRecycleBin(HWND owner, const std::vector<std::wstring>& paths);
+FileOpResult DeleteToRecycleBinEx(HWND owner, const std::vector<std::wstring>& paths);
 
 bool RenameEntry(
     const std::wstring& oldPath,
@@ -62,6 +70,11 @@ bool CreateNewFolder(
     std::wstring* outCreatedPath = nullptr);
 
 bool TransferFiles(
+    HWND owner,
+    const std::vector<std::wstring>& srcPaths,
+    const std::wstring& destDir,
+    bool move);
+FileOpResult TransferFilesEx(
     HWND owner,
     const std::vector<std::wstring>& srcPaths,
     const std::wstring& destDir,
@@ -83,7 +96,11 @@ bool CopyTextToClipboard(HWND owner, const std::wstring& text);
 bool ShowPropertiesDialog(HWND owner, const std::wstring& path);
 
 bool PasteFromClipboard(HWND owner, const std::wstring& destDir);
+FileOpResult PasteFromClipboardEx(HWND owner, const std::wstring& destDir);
 bool HasClipboardFiles();
+bool AreAllPathsInDirectory(
+    const std::vector<std::wstring>& srcPaths,
+    const std::wstring& destDir);
 
 bool PickFolderDialog(
     HWND owner,

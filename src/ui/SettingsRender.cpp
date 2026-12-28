@@ -822,23 +822,23 @@ void SettingsWindow::DrawRowCard(RowModel& row, bool isDark) {
         StrokeRound(row.cardRect, 6.0f, AccentColor(0.85f), 1.5f);
     }
 
-    const D2D1_RECT_F iconR = D2D1::RectF(row.cardRect.left + 16.0f, cy - 10.0f, row.cardRect.left + 36.0f, cy + 10.0f);
+    const float textCy = row.stacked ? (row.cardRect.top + 30.0f) : cy;
+    const D2D1_RECT_F iconR = D2D1::RectF(row.cardRect.left + 16.0f, textCy - 10.0f, row.cardRect.left + 36.0f, textCy + 10.0f);
     if (row.icon != IconKind::None) {
         DrawItemIcon(row.icon, iconR, isDark, !isDisabledRow);
     }
 
     float textLeft = (row.icon != IconKind::None) ? (row.cardRect.left + 52.0f) : (row.cardRect.left + 18.0f);
     float textRight = row.cardRect.right - 18.0f;
-    if (row.ctrl1Rect.right > row.ctrl1Rect.left) {
-        textRight = row.ctrl1Rect.left - 14.0f;
+    if (!row.stacked && row.ctrl1Rect.right > row.ctrl1Rect.left) {
+        textRight = std::max(textLeft, row.ctrl1Rect.left - 12.0f);
     }
-    textRight = std::max(textLeft + 60.0f, textRight);
 
     const bool hasDesc = !row.desc.empty();
     const D2D1_COLOR_F titleCol = TextPrimary(isDark, isDisabledRow ? 0.48f : 0.96f);
     if (hasDesc) {
         DrawText(row.title, fmtCardTitle_,
-                 D2D1::RectF(textLeft, cy - 20.0f, textRight, cy), titleCol);
+                 D2D1::RectF(textLeft, textCy - 20.0f, textRight, textCy), titleCol);
         D2D1_COLOR_F descCol = TextSecondary(isDark);
         if (row.id == ItemId::Hotkey && !hotkeyStatusText_.empty()) {
             if (hotkeyError_) {
@@ -849,10 +849,12 @@ void SettingsWindow::DrawRowCard(RowModel& row, bool isDark) {
         }
         if (isDisabledRow) descCol.a *= 0.65f;
         DrawText(row.desc, fmtCardDesc_,
-                 D2D1::RectF(textLeft, cy + 1.0f, textRight, cy + 20.0f), descCol);
+                 D2D1::RectF(textLeft, textCy + 1.0f, textRight, textCy + 20.0f), descCol);
     } else {
+        const float titleTop = row.stacked ? (row.cardRect.top + 8.0f) : row.cardRect.top;
+        const float titleBot = row.stacked ? (row.cardRect.top + 52.0f) : row.cardRect.bottom;
         DrawText(row.title, fmtCardTitle_,
-                 D2D1::RectF(textLeft, row.cardRect.top, textRight, row.cardRect.bottom), titleCol);
+                 D2D1::RectF(textLeft, titleTop, textRight, titleBot), titleCol);
     }
 
     switch (row.kind) {
