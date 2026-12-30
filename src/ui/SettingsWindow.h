@@ -18,6 +18,13 @@ namespace dbl::ui {
 
 struct SharedD2D;
 
+struct BoxSummary {
+    std::wstring id;
+    std::wstring title;
+    std::wstring folderPath;
+    bool hidden = false;
+};
+
 struct SettingsWindowCallbacks {
     std::function<void(const AppSettings& updated)> onSettingsChanged;
     std::function<bool(const HotkeyConfig& hk, std::wstring& outMessage)> onHotkeyChanged;
@@ -28,6 +35,8 @@ struct SettingsWindowCallbacks {
     std::function<void()> onMapFolder;
     std::function<void()> onClearCaches;
     std::function<std::wstring()> onGetCacheSummary;
+    std::function<std::vector<BoxSummary>()> onGetBoxes;
+    std::function<void(const std::wstring& boxId, bool hidden)> onSetBoxHidden;
     std::function<void(bool active)> onModalStateChanged;
     std::function<void()> onClosed;
 };
@@ -44,6 +53,7 @@ public:
     void Close();
     void BringToFront();
     void SyncSettings(const AppSettings& settings);
+    void SyncBoxes(const std::vector<BoxSummary>& boxes);
     bool IsOpen() const { return hwnd_ != nullptr && IsWindow(hwnd_); }
     HWND GetHwnd() const { return hwnd_; }
 
@@ -102,7 +112,8 @@ private:
         ShowFileExtensions,
         OpenOnSingleClick,
         ItemSpacing,
-        DropAction
+        DropAction,
+        BoxVisibilityItem
     };
 
     enum class IconKind : int {
@@ -135,6 +146,7 @@ private:
         RowKind kind = RowKind::Toggle;
         ItemId id = ItemId::None;
         IconKind icon = IconKind::None;
+        std::wstring boxId;
         std::wstring title;
         std::wstring desc;
         std::wstring valueText;
@@ -162,6 +174,7 @@ private:
 
     struct ToggleAnim {
         ItemId id = ItemId::None;
+        std::wstring boxId;
         float from = 0.0f;
         float to = 1.0f;
         uint64_t startMs = 0;
@@ -213,10 +226,10 @@ private:
     void BuildRowsForPage(NavPage page, std::vector<RowModel>& out);
     RowModel MakeRow(ItemId id) const;
     bool UpdateMemoryText();
-    void StartToggleAnim(ItemId id, bool on);
+    void StartToggleAnim(ItemId id, bool on, const std::wstring& boxId = L"");
     void EnsureAnimTimer();
     void StepAnimations();
-    float GetToggleVisualProgress(ItemId id, bool actualOn) const;
+    float GetToggleVisualProgress(ItemId id, bool actualOn, const std::wstring& boxId = L"") const;
 
     // Input & interaction (SettingsWindow.cpp)
     void OnMouseMove(int px, int py);
@@ -393,6 +406,7 @@ private:
     int dialogFocusedBtn_ = 2; // 1 = reset primary, 2 = cancel secondary (MB_DEFBUTTON2)
 
     // Animations & live metrics
+    std::vector<BoxSummary> boxes_;
     std::vector<ToggleAnim> toggleAnims_;
     uint64_t pageAnimStartMs_ = 0;
     std::wstring memoryValueText_;

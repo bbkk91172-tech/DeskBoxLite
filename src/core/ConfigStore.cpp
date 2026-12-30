@@ -498,6 +498,7 @@ std::vector<BoxConfig> ConfigStore::LoadBoxes() const {
         }
         box.positionLocked = item.GetBool("positionLocked", false);
         box.sizeLocked = item.GetBool("sizeLocked", false);
+        box.hidden = item.GetBool("hidden", false);
         if (box.id.empty()) {
             box.id = GenerateBoxId();
         }
@@ -535,6 +536,7 @@ bool ConfigStore::SaveBoxes(const std::vector<BoxConfig>& boxes) const {
         item.Set("customOrder", std::move(orderArr));
         item.Set("positionLocked", JsonValue(box.positionLocked));
         item.Set("sizeLocked", JsonValue(box.sizeLocked));
+        item.Set("hidden", JsonValue(box.hidden));
         arr.PushBack(std::move(item));
     }
 

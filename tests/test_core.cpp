@@ -276,6 +276,7 @@ void TestConfigStoreAtomicSaveLoad() {
     b1.sortAscending = false;
     b1.positionLocked = true;
     b1.sizeLocked = true;
+    b1.hidden = true;
     boxes.push_back(b1);
 
     dbl::BoxConfig b2;
@@ -311,8 +312,10 @@ void TestConfigStoreAtomicSaveLoad() {
         EXPECT(loadedBoxes[0].sortAscending == false);
         EXPECT(loadedBoxes[0].positionLocked == true);
         EXPECT(loadedBoxes[0].sizeLocked == true);
+        EXPECT(loadedBoxes[0].hidden == true);
 
         EXPECT(loadedBoxes[1].id == b2.id);
+        EXPECT(loadedBoxes[1].hidden == false);
         EXPECT(loadedBoxes[1].title == b2.title);
         EXPECT(loadedBoxes[1].folderPath == b2.folderPath);
         EXPECT(loadedBoxes[1].isManaged == false);

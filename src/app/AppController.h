@@ -46,7 +46,8 @@ private:
         kReqMapFolder = 2,
         kReqDeleteBox = 3,
         kReqOpenSettings = 4,
-        kReqSettingsClosed = 5
+        kReqSettingsClosed = 5,
+        kReqHideBox = 6
     };
 
     static constexpr UINT_PTR kTimerDesktopSync = 2001;
@@ -112,7 +113,11 @@ private:
     void ShowTrayMenu(POINT screenPt);
     void HandleCreateManagedBox();
     void HandleMapExistingFolder();
+    void HandleHideBox(ui::BoxWindow* target);
     void HandleDeleteBox(ui::BoxWindow* target);
+    void SetBoxHidden(const std::wstring& boxId, bool hidden);
+    std::vector<ui::BoxSummary> CollectBoxSummaries() const;
+    void NotifySettingsBoxesChanged();
     void HandleOpenSettings();
     void HandleSettingsClosed(uint64_t expectedGen);
     void HandlePreviewAnimation();

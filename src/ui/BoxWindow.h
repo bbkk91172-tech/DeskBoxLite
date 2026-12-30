@@ -60,6 +60,7 @@ struct BoxWindowCallbacks {
     std::function<void(BoxWindow* win)> onDeactivated;
     std::function<void(BoxWindow* win)> onRequestCreateBox;
     std::function<void(BoxWindow* win)> onRequestMapFolder;
+    std::function<void(BoxWindow* win)> onRequestHideBox;
     std::function<void(BoxWindow* win)> onRequestDeleteBox;
     std::function<void(BoxWindow* win)> onRequestOpenSettings;
     std::function<void(BoxWindow* win)> onItemLaunched;

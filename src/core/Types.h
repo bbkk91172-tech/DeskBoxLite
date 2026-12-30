@@ -87,6 +87,7 @@ struct BoxConfig {
     std::vector<std::wstring> customOrder;
     bool positionLocked = false;
     bool sizeLocked = false;
+    bool hidden = false;
 };
 
 struct FileEntry {

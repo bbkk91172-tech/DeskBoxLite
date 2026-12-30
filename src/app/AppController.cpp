@@ -300,7 +300,7 @@ ui::BoxWindow* AppController::SpawnBox(const BoxConfig& cfg, bool initiallyVisib
         EnsureDirectoryRecursive(cfg.folderPath);
     }
     auto win = std::make_unique<ui::BoxWindow>(cfg, &sharedD2D_, &iconCache_, MakeBoxCallbacks());
-    if (!win->Create(hInstance_, settings_, initiallyVisible)) {
+    if (!win->Create(hInstance_, settings_, initiallyVisible && !cfg.hidden)) {
         return nullptr;
     }
     ui::BoxWindow* ptr = win.get();
@@ -316,6 +316,7 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
     };
     cb.onConfigChanged = [this](ui::BoxWindow*) {
         SaveAllConfigs();
+        NotifySettingsBoxesChanged();
     };
     cb.onActivated = [this](ui::BoxWindow* win) {
         if (raisingBoxes_) return;
@@ -374,6 +375,9 @@ ui::BoxWindowCallbacks AppController::MakeBoxCallbacks() {
     };
     cb.onRequestMapFolder = [this](ui::BoxWindow*) {
         PostMessageW(hotkeyTray_.GetHostHwnd(), WM_APP_BOX_REQUEST, kReqMapFolder, 0);
+    };
+    cb.onRequestHideBox = [this](ui::BoxWindow* win) {
+        PostMessageW(hotkeyTray_.GetHostHwnd(), WM_APP_BOX_REQUEST, kReqHideBox, reinterpret_cast<LPARAM>(win));
     };
     cb.onRequestDeleteBox = [this](ui::BoxWindow* win) {
         PostMessageW(hotkeyTray_.GetHostHwnd(), WM_APP_BOX_REQUEST, kReqDeleteBox, reinterpret_cast<LPARAM>(win));
@@ -645,7 +649,7 @@ std::vector<dbl::win::AnimatedWindow> AppController::BuildAnimatedWindowList() c
     std::vector<dbl::win::AnimatedWindow> list;
     list.reserve(boxes_.size());
     for (const auto& b : boxes_) {
-        if (!b || !b->GetHwnd()) continue;
+        if (!b || !b->GetHwnd() || b->GetConfig().hidden) continue;
         const BoxConfig& cfg = b->GetConfig();
         RECT target{cfg.x, cfg.y, cfg.x + cfg.width, cfg.y + cfg.height};
         target = dbl::win::ClampRectToWorkArea(target);
@@ -844,7 +848,7 @@ bool AppController::AnyBoxBlockingBlur() const {
 
 void AppController::ReattachBoxesToDesktop(bool forceBottom) {
     for (const auto& b : boxes_) {
-        if (b && b->GetHwnd()) {
+        if (b && b->GetHwnd() && !b->GetConfig().hidden) {
             dbl::win::AttachToDesktopLayer(b->GetHwnd(), forceBottom);
         }
     }
@@ -854,11 +858,28 @@ std::vector<HWND> AppController::CollectBoxHwnds() const {
     std::vector<HWND> hwnds;
     hwnds.reserve(boxes_.size());
     for (const auto& b : boxes_) {
-        if (b && b->GetHwnd()) {
+        if (b && b->GetHwnd() && !b->GetConfig().hidden) {
             hwnds.push_back(b->GetHwnd());
         }
     }
     return hwnds;
+}
+
+std::vector<ui::BoxSummary> AppController::CollectBoxSummaries() const {
+    std::vector<ui::BoxSummary> out;
+    out.reserve(boxes_.size());
+    for (const auto& b : boxes_) {
+        if (!b) continue;
+        const BoxConfig& cfg = b->GetConfig();
+        out.push_back(ui::BoxSummary{cfg.id, cfg.title, cfg.folderPath, cfg.hidden});
+    }
+    return out;
+}
+
+void AppController::NotifySettingsBoxesChanged() {
+    if (settingsWin_ && settingsWin_->IsOpen()) {
+        settingsWin_->SyncBoxes(CollectBoxSummaries());
+    }
 }
 
 bool AppController::IsExplorerFolderWindow(HWND hwnd) {
@@ -1293,7 +1314,7 @@ void AppController::HandleTimer(UINT_PTR timerId) {
                     std::vector<HWND> resting;
                     resting.reserve(boxes_.size());
                     for (const auto& b : boxes_) {
-                        if (b && b->GetHwnd()) resting.push_back(b->GetHwnd());
+                        if (b && b->GetHwnd() && !b->GetConfig().hidden) resting.push_back(b->GetHwnd());
                     }
                     if (!resting.empty()) {
                         dbl::win::SyncShowDesktopZOrder(resting);
@@ -1402,6 +1423,9 @@ void AppController::HandleCustomMessage(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case kReqMapFolder:
             HandleMapExistingFolder();
+            break;
+        case kReqHideBox:
+            HandleHideBox(reinterpret_cast<ui::BoxWindow*>(lp));
             break;
         case kReqDeleteBox:
             HandleDeleteBox(reinterpret_cast<ui::BoxWindow*>(lp));
@@ -1514,7 +1538,7 @@ void AppController::ShowTrayMenu(POINT screenPt) {
             boxesVisible_ = true;
             boxesRaised_ = false;
             for (auto& b : boxes_) {
-                if (b && b->GetHwnd()) ShowWindow(b->GetHwnd(), SW_SHOWNOACTIVATE);
+                if (b && b->GetHwnd() && !b->GetConfig().hidden) ShowWindow(b->GetHwnd(), SW_SHOWNOACTIVATE);
             }
             ReattachBoxesToDesktop(true);
             ReleaseSettingsGuestLayer();
@@ -1639,6 +1663,7 @@ void AppController::HandleCreateManagedBox() {
         dbl::win::RaiseWindowGroup(hwnds, win->GetHwnd(), useTopmost, true);
         raisingBoxes_ = false;
         SyncSettingsGuestLayer();
+        NotifySettingsBoxesChanged();
         SaveAllConfigs();
         win->StartInlineTitleRename();
     }
@@ -1695,8 +1720,88 @@ void AppController::HandleMapExistingFolder() {
         dbl::win::RaiseWindowGroup(hwnds, win->GetHwnd(), useTopmost, true);
         raisingBoxes_ = false;
         SyncSettingsGuestLayer();
+        NotifySettingsBoxesChanged();
         SaveAllConfigs();
     }
+}
+
+void AppController::HandleHideBox(ui::BoxWindow* target) {
+    if (!target) return;
+    auto it = std::find_if(boxes_.begin(), boxes_.end(),
+        [target](const std::unique_ptr<ui::BoxWindow>& p) { return p.get() == target; });
+    if (it == boxes_.end() || !(*it)) return;
+    const std::wstring id = (*it)->GetConfig().id;
+    const std::wstring title = (*it)->GetConfig().title;
+    SetBoxHidden(id, true);
+    hotkeyTray_.ShowBalloon(
+        L"DeskBoxLite",
+        L"已隐藏「" + title + L"」，可在设置 → 收纳与文件中重新显示。",
+        false);
+}
+
+void AppController::SetBoxHidden(const std::wstring& boxId, bool hidden) {
+    auto it = std::find_if(boxes_.begin(), boxes_.end(),
+        [&boxId](const std::unique_ptr<ui::BoxWindow>& p) { return p && p->GetConfig().id == boxId; });
+    if (it == boxes_.end() || !(*it)) return;
+
+    ui::BoxWindow* box = it->get();
+    BoxConfig& cfg = box->GetMutableConfig();
+    if (cfg.hidden == hidden) return;
+
+    HWND hwnd = box->GetHwnd();
+    if (hidden) {
+        if (boxesVisible_ && !animDriver_.IsAnimating() && hwnd && IsWindowVisible(hwnd)) {
+            box->SyncConfigFromWindowRect();
+        }
+        cfg.hidden = true;
+        if (launchSourceBox_ == box) {
+            ClearLaunchPin();
+        }
+        if (hwnd && IsWindow(hwnd)) {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        box->OnBoxesHidden(settings_.performanceMode);
+        if (CollectBoxHwnds().empty()) {
+            boxesVisible_ = false;
+            boxesRaised_ = false;
+            ReleaseSettingsGuestLayer();
+        }
+    } else {
+        cfg.hidden = false;
+        if (hwnd && IsWindow(hwnd)) {
+            RECT rc{cfg.x, cfg.y, cfg.x + cfg.width, cfg.y + cfg.height};
+            RECT clamped = dbl::win::ClampRectToWorkArea(rc);
+            if (clamped.left != rc.left || clamped.top != rc.top ||
+                clamped.right != rc.right || clamped.bottom != rc.bottom) {
+                cfg.x = clamped.left;
+                cfg.y = clamped.top;
+                cfg.width = clamped.right - clamped.left;
+                cfg.height = clamped.bottom - clamped.top;
+                SetWindowPos(hwnd, nullptr, cfg.x, cfg.y, cfg.width, cfg.height,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            box->Invalidate();
+        }
+        boxesVisible_ = true;
+        if (settings_.layerMode == LayerMode::DynamicDesktop) {
+            if (hwnd && IsWindow(hwnd)) {
+                dbl::win::AttachToDesktopLayer(hwnd, true);
+            }
+        } else {
+            std::vector<HWND> hwnds = dbl::win::FilterWindowsOnMonitor(CollectBoxHwnds(), hwnd);
+            if (!hwnds.empty()) {
+                raisingBoxes_ = true;
+                dbl::win::RaiseWindowGroup(hwnds, hwnd, true, false);
+                raisingBoxes_ = false;
+            }
+            boxesRaised_ = true;
+            SyncSettingsGuestLayer();
+        }
+    }
+
+    SaveAllConfigs();
+    NotifySettingsBoxesChanged();
 }
 
 void AppController::HandleDeleteBox(ui::BoxWindow* target) {
@@ -1724,6 +1829,7 @@ void AppController::HandleDeleteBox(ui::BoxWindow* target) {
         }
         (*freshIt)->Destroy();
         boxes_.erase(freshIt);
+        NotifySettingsBoxesChanged();
         SaveAllConfigs();
     }
 }
@@ -1880,6 +1986,14 @@ void AppController::HandleOpenSettings() {
                          L" 项、缩略图 " + std::to_wstring(st.thumbCount) + L" 项（约 " +
                          dbl::fs::FormatFileSize(static_cast<uint64_t>(st.approxBytes)) + L"）";
         return s;
+    };
+
+    cb.onGetBoxes = [this]() {
+        return CollectBoxSummaries();
+    };
+
+    cb.onSetBoxHidden = [this](const std::wstring& boxId, bool hidden) {
+        SetBoxHidden(boxId, hidden);
     };
 
     cb.onModalStateChanged = [this](bool active) {

@@ -67,6 +67,7 @@ enum BoxMenuCmd : UINT {
     kCmdCreateBox = 1050,
     kCmdMapFolder = 1051,
     kCmdOpenSettings = 1052,
+    kCmdHideBox = 1059,
     kCmdDeleteBox = 1060,
     // Fast two-tier item context menu IDs
     kCmdItemOpen = 1101,
@@ -2981,6 +2982,7 @@ void BoxWindow::ShowEmptyContextMenu(POINT screenPt) {
     items.push_back(FluentMenuItem::Action(kCmdMapFolder, L"映射新文件夹...", L"\uE8B7"));
     items.push_back(FluentMenuItem::Action(kCmdOpenSettings, L"设置...", L"\uE713"));
     items.push_back(FluentMenuItem::Separator());
+    items.push_back(FluentMenuItem::Action(kCmdHideBox, L"隐藏此收纳盒", L"\uED1A"));
     items.push_back(FluentMenuItem::Action(kCmdDeleteBox, L"删除此收纳盒", L"\uE74D", L"", true, false, true));
 
     FluentMenuOptions opts{};
@@ -3272,6 +3274,9 @@ void BoxWindow::HandleCommonBoxMenuCommand(UINT cmdId) {
             break;
         case kCmdOpenSettings:
             if (callbacks_.onRequestOpenSettings) callbacks_.onRequestOpenSettings(this);
+            break;
+        case kCmdHideBox:
+            if (callbacks_.onRequestHideBox) callbacks_.onRequestHideBox(this);
             break;
         case kCmdDeleteBox:
             if (callbacks_.onRequestDeleteBox) callbacks_.onRequestDeleteBox(this);

@@ -198,6 +198,9 @@ SettingsWindow::SettingsWindow(const AppSettings& settings, SharedD2D* d2d, Sett
       customHue_(RgbToHue(settings.customAccentColor)),
       lastSystemDark_(IsSystemDarkTheme()),
       lastSystemAccent_(ResolveSystemAccentRgb()) {
+    if (callbacks_.onGetBoxes) {
+        boxes_ = callbacks_.onGetBoxes();
+    }
 }
 
 SettingsWindow::~SettingsWindow() {
@@ -349,6 +352,14 @@ void SettingsWindow::SyncSettings(const AppSettings& settings) {
         ApplySelfAppearance();
         UpdateMemoryText();
         RebuildRows();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::SyncBoxes(const std::vector<BoxSummary>& boxes) {
+    boxes_ = boxes;
+    if (IsOpen() && page_ == NavPage::Files) {
+        RebuildRows(false);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -874,6 +885,33 @@ void SettingsWindow::BuildRowsForPage(NavPage page, std::vector<RowModel>& out) 
             sec(L"收纳目录");
             add(ItemId::StorageRoot);
             add(ItemId::CreateOrMap);
+            sec(L"收纳盒显示与隐藏");
+            if (boxes_.empty()) {
+                RowModel emptyRow;
+                emptyRow.kind = RowKind::Metric;
+                emptyRow.icon = IconKind::Folder;
+                emptyRow.title = L"暂无收纳盒";
+                emptyRow.desc = L"请在上方新建收纳盒或映射本地文件夹";
+                emptyRow.valueText = L"0 个";
+                emptyRow.enabled = false;
+                out.push_back(std::move(emptyRow));
+            } else {
+                for (const auto& box : boxes_) {
+                    RowModel r;
+                    r.kind = RowKind::Toggle;
+                    r.id = ItemId::BoxVisibilityItem;
+                    r.boxId = box.id;
+                    r.icon = IconKind::Folder;
+                    r.title = box.title.empty() ? L"未命名收纳盒" : box.title;
+                    r.desc = box.hidden
+                        ? (L"已隐藏 · " + box.folderPath)
+                        : box.folderPath;
+                    r.toggleOn = !box.hidden;
+                    r.enabled = true;
+                    r.height = 60.0f;
+                    out.push_back(std::move(r));
+                }
+            }
             sec(L"文件展示与拖拽");
             add(ItemId::ShowImageThumbnails);
             add(ItemId::ShowFileExtensions);
@@ -1227,12 +1265,17 @@ SettingsWindow::RowModel SettingsWindow::MakeRow(ItemId id) const {
 
 void SettingsWindow::RebuildRows(bool resetScroll) {
     ItemId focusedId = ItemId::None;
+    std::wstring focusedBoxId;
     if (!resetScroll && focusedRowIndex_ >= 0 &&
         focusedRowIndex_ < static_cast<int>(rows_.size())) {
         focusedId = rows_[static_cast<size_t>(focusedRowIndex_)].id;
+        focusedBoxId = rows_[static_cast<size_t>(focusedRowIndex_)].boxId;
     }
 
     rows_.clear();
+    if (callbacks_.onGetBoxes) {
+        boxes_ = callbacks_.onGetBoxes();
+    }
     BuildRowsForPage(page_, rows_);
     if (resetScroll) {
         scrollOffset_ = 0.0f;
@@ -1243,7 +1286,7 @@ void SettingsWindow::RebuildRows(bool resetScroll) {
     focusedRowIndex_ = -1;
     if (focusedId != ItemId::None) {
         for (size_t i = 0; i < rows_.size(); ++i) {
-            if (rows_[i].id == focusedId && rows_[i].enabled) {
+            if (rows_[i].id == focusedId && rows_[i].boxId == focusedBoxId && rows_[i].enabled) {
                 focusedRowIndex_ = static_cast<int>(i);
                 break;
             }
@@ -1679,12 +1722,23 @@ void SettingsWindow::HandleToggleClick(RowModel& row) {
             settings_.desktopDoubleClickEnabled = newVal;
             NotifySettingsChanged();
             break;
+        case ItemId::BoxVisibilityItem:
+            for (auto& box : boxes_) {
+                if (box.id == row.boxId) {
+                    box.hidden = !newVal;
+                    break;
+                }
+            }
+            if (callbacks_.onSetBoxHidden) {
+                callbacks_.onSetBoxHidden(row.boxId, !newVal);
+            }
+            break;
         default:
             break;
     }
 
     const bool animTarget = (row.id == ItemId::AutoStart) ? settings_.autoStart : newVal;
-    StartToggleAnim(row.id, animTarget);
+    StartToggleAnim(row.id, animTarget, row.boxId);
     UpdateMemoryText();
     RebuildRows();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1941,13 +1995,13 @@ void SettingsWindow::SetSliderFromPoint(RowModel& row, float dipX) {
 // Toggle Animation & Color Conversion
 // ============================================================================
 
-void SettingsWindow::StartToggleAnim(ItemId id, bool on) {
+void SettingsWindow::StartToggleAnim(ItemId id, bool on, const std::wstring& boxId) {
     const float target = on ? 1.0f : 0.0f;
     float current = target;
     bool found = false;
     for (auto& a : toggleAnims_) {
-        if (a.id == id) {
-            current = GetToggleVisualProgress(id, !on);
+        if (a.id == id && a.boxId == boxId) {
+            current = GetToggleVisualProgress(id, !on, boxId);
             a.from = current;
             a.to = target;
             a.startMs = GetTickCount64();
@@ -1957,14 +2011,14 @@ void SettingsWindow::StartToggleAnim(ItemId id, bool on) {
     }
     if (!found) {
         current = on ? 0.0f : 1.0f;
-        toggleAnims_.push_back(ToggleAnim{id, current, target, GetTickCount64(), 160});
+        toggleAnims_.push_back(ToggleAnim{id, boxId, current, target, GetTickCount64(), 160});
     }
     EnsureAnimTimer();
 }
 
-float SettingsWindow::GetToggleVisualProgress(ItemId id, bool actualOn) const {
+float SettingsWindow::GetToggleVisualProgress(ItemId id, bool actualOn, const std::wstring& boxId) const {
     for (const auto& a : toggleAnims_) {
-        if (a.id == id) {
+        if (a.id == id && a.boxId == boxId) {
             const double elapsed = static_cast<double>(GetTickCount64() - a.startMs);
             double t = a.durationMs > 0 ? std::clamp(elapsed / static_cast<double>(a.durationMs), 0.0, 1.0) : 1.0;
             const double e = 1.0 - std::pow(1.0 - t, 3.0);

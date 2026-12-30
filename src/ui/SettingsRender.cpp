@@ -859,7 +859,7 @@ void SettingsWindow::DrawRowCard(RowModel& row, bool isDark) {
 
     switch (row.kind) {
         case RowKind::Toggle:
-            DrawToggleControl(row.ctrl1Rect, GetToggleVisualProgress(row.id, row.toggleOn),
+            DrawToggleControl(row.ctrl1Rect, GetToggleVisualProgress(row.id, row.toggleOn, row.boxId),
                               isDark, isHovered, isPressed, row.enabled);
             break;
 
