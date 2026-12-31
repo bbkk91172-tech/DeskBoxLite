@@ -103,6 +103,9 @@ bool AppController::Initialize(HINSTANCE hInstance, const LaunchOptions& options
             RaiseBoxesToForeground();
         }
     };
+    trayCb.onSystemThemeChanged = [this]() {
+        ApplyTrayIconStyle();
+    };
     trayCb.onCustomMessage = [this](UINT msg, WPARAM wp, LPARAM lp) {
         HandleCustomMessage(msg, wp, lp);
     };
@@ -533,8 +536,20 @@ void AppController::CleanupAfterBoxesHidden() {
 
 namespace {
 
+float SdRoundBox2D(float px, float py, float bx, float by, float r) {
+    const float qx = std::fabs(px) - bx + r;
+    const float qy = std::fabs(py) - by + r;
+    const float mx = std::max(qx, 0.0f);
+    const float my = std::max(qy, 0.0f);
+    return std::sqrt(mx * mx + my * my) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+// High-contrast 4x4 supersampled anti-aliased oblique 3-card tray icon
+// Matches app.ico's layered glass cards silhouette and Windows 11 native tray stroke weight.
 HICON CreateMonoTrayIcon(uint32_t rgbColor) {
-    const int size = 32;
+    const int sysSm = GetSystemMetrics(SM_CXSMICON);
+    const int size = std::clamp(sysSm > 0 ? sysSm : 32, 16, 64);
+
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = size;
@@ -549,40 +564,74 @@ HICON CreateMonoTrayIcon(uint32_t rgbColor) {
         if (dib) DeleteObject(dib);
         return nullptr;
     }
-    memset(bits, 0, size * size * 4);
 
-    HDC screen = GetDC(nullptr);
-    HDC dc = CreateCompatibleDC(screen);
-    if (screen) ReleaseDC(nullptr, screen);
-    HGDIOBJ oldBmp = SelectObject(dc, dib);
+    const uint8_t fgR = static_cast<uint8_t>((rgbColor >> 16) & 0xFF);
+    const uint8_t fgG = static_cast<uint8_t>((rgbColor >> 8) & 0xFF);
+    const uint8_t fgB = static_cast<uint8_t>(rgbColor & 0xFF);
 
-    HBRUSH br = CreateSolidBrush(RGB(
-        static_cast<int>((rgbColor >> 16) & 0xFF),
-        static_cast<int>((rgbColor >> 8) & 0xFF),
-        static_cast<int>(rgbColor & 0xFF)));
-    HGDIOBJ oldBr = SelectObject(dc, br);
-    SelectObject(dc, GetStockObject(NULL_PEN));
+    constexpr float kCx[3] = { 0.340f, 0.495f, 0.650f };
+    constexpr float kCy[3] = { 0.355f, 0.495f, 0.635f };
+    constexpr float kHw = 0.275f;
+    constexpr float kHh = 0.240f;
+    constexpr float kCr = 0.068f;
+    constexpr float kSkew = 0.36f;
 
-    // Three stacked stepped plates
-    RoundRect(dc, 2, 15, 19, 31, 6, 6);
-    RoundRect(dc, 7, 9, 24, 25, 6, 6);
-    RoundRect(dc, 12, 3, 29, 19, 6, 6);
-
-    SelectObject(dc, oldBr);
-    DeleteObject(br);
-    SelectObject(dc, oldBmp);
-    DeleteDC(dc);
+    const float strokePx = std::max(1.18f, static_cast<float>(size) * 0.065f);
+    const float strokeN = strokePx / static_cast<float>(size);
+    constexpr int kSS = 4;
 
     uint8_t* px = static_cast<uint8_t*>(bits);
-    for (int i = 0; i < size * size; ++i) {
-        if (px[i * 4] != 0 || px[i * 4 + 1] != 0 || px[i * 4 + 2] != 0) {
-            px[i * 4 + 3] = 255;
-        } else {
-            px[i * 4 + 3] = 0;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            float alphaSum = 0.0f;
+            for (int sy = 0; sy < kSS; ++sy) {
+                const float py = (static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / kSS) / static_cast<float>(size);
+                for (int sx = 0; sx < kSS; ++sx) {
+                    const float pxf = (static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) / kSS) / static_cast<float>(size);
+
+                    float a = 0.0f;
+                    for (int i = 0; i < 3; ++i) {
+                        const float dx = pxf - kCx[i];
+                        const float dy = (py - kCy[i]) + dx * kSkew;
+                        const float d = SdRoundBox2D(dx, dy, kHw, kHh, kCr);
+                        if (d <= 0.0f) {
+                            const bool onBorder = (d >= -strokeN);
+                            if (i == 2) {
+                                // Front frosted glass card: crisp bright rim + delicate translucent glass fill
+                                a = onBorder ? 1.0f : 0.22f;
+                            } else if (i == 1) {
+                                // Middle card: crisp rim, cleanly occludes rear card behind it
+                                a = onBorder ? 0.92f : 0.0f;
+                            } else {
+                                // Back card: crisp rim
+                                a = onBorder ? 0.80f : 0.0f;
+                            }
+                        }
+                    }
+                    alphaSum += a;
+                }
+            }
+
+            const float finalA = std::clamp(alphaSum / static_cast<float>(kSS * kSS), 0.0f, 1.0f);
+            const uint8_t alphaByte = static_cast<uint8_t>(std::lround(finalA * 255.0f));
+            const size_t idx = static_cast<size_t>(y * size + x) * 4;
+            if (alphaByte == 0) {
+                px[idx] = 0;
+                px[idx + 1] = 0;
+                px[idx + 2] = 0;
+                px[idx + 3] = 0;
+            } else {
+                px[idx] = fgB;
+                px[idx + 1] = fgG;
+                px[idx + 2] = fgR;
+                px[idx + 3] = alphaByte;
+            }
         }
     }
 
-    HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    const int maskStride = ((size + 15) / 16) * 2;
+    std::vector<uint8_t> maskBits(static_cast<size_t>(maskStride * size), 0);
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, maskBits.data());
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmColor = dib;
@@ -598,11 +647,10 @@ HICON CreateMonoTrayIcon(uint32_t rgbColor) {
 void AppController::ApplyTrayIconStyle() {
     if (!hotkeyTray_.GetHostHwnd()) return;
 
-    bool useColor = false;
     switch (settings_.trayIconStyle) {
         case TrayIconStyle::Colorful:
-            useColor = true;
-            break;
+            hotkeyTray_.SetIcon(appIcon_, false);
+            return;
         case TrayIconStyle::MonoLight:
             if (!monoLightTrayIcon_) monoLightTrayIcon_ = CreateMonoTrayIcon(0xFFFFFFu);
             hotkeyTray_.SetIcon(monoLightTrayIcon_, false);
@@ -613,15 +661,16 @@ void AppController::ApplyTrayIconStyle() {
             return;
         case TrayIconStyle::FollowTheme:
         default:
-            useColor = IsSystemDarkTheme();
-            break;
-    }
-
-    if (useColor) {
-        hotkeyTray_.SetIcon(appIcon_, false);
-    } else {
-        if (!monoDarkTrayIcon_) monoDarkTrayIcon_ = CreateMonoTrayIcon(0x18181Cu);
-        hotkeyTray_.SetIcon(monoDarkTrayIcon_, false);
+            if (IsTaskbarDarkTheme()) {
+                // Dark taskbar -> crisp high-contrast white 3-card tray icon
+                if (!monoLightTrayIcon_) monoLightTrayIcon_ = CreateMonoTrayIcon(0xFFFFFFu);
+                hotkeyTray_.SetIcon(monoLightTrayIcon_, false);
+            } else {
+                // Light taskbar -> crisp high-contrast dark 3-card tray icon
+                if (!monoDarkTrayIcon_) monoDarkTrayIcon_ = CreateMonoTrayIcon(0x18181Cu);
+                hotkeyTray_.SetIcon(monoDarkTrayIcon_, false);
+            }
+            return;
     }
 }
 

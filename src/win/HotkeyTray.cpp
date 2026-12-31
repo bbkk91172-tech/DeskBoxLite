@@ -377,6 +377,13 @@ LRESULT HotkeyTray::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
 
+        case WM_SETTINGCHANGE:
+            if (callbacks_.onSystemThemeChanged &&
+                (lp == 0 || _wcsicmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0)) {
+                callbacks_.onSystemThemeChanged();
+            }
+            break;
+
         case WM_DESTROY:
             KillTimer(hwnd, kTimerRightClickRecovery);
             UnregisterHotkey();

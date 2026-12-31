@@ -127,6 +127,7 @@ std::wstring FormatHotkeyText(const HotkeyConfig& hk);
 std::wstring GenerateBoxId();
 
 bool IsSystemDarkTheme();
+bool IsTaskbarDarkTheme();
 bool ResolveIsDark(ThemeMode mode);
 uint32_t ResolveSystemAccentRgb();
 uint32_t GetEffectiveAccentRgb(const AppSettings& s);

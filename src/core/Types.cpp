@@ -240,6 +240,23 @@ bool IsSystemDarkTheme() {
     return false;
 }
 
+bool IsTaskbarDarkTheme() {
+    DWORD value = 1; // 1 = light taskbar, 0 = dark taskbar
+    DWORD size = sizeof(value);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size);
+    if (status == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return IsSystemDarkTheme();
+}
+
 bool ResolveIsDark(ThemeMode mode) {
     switch (mode) {
         case ThemeMode::Light: return false;

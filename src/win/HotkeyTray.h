@@ -25,6 +25,7 @@ public:
         std::function<void(POINT screenPt)> onTrayContextMenu;
         std::function<void(UINT_PTR timerId)> onTimer;
         std::function<void()> onSingleInstanceWake;
+        std::function<void()> onSystemThemeChanged;
         std::function<void(UINT msg, WPARAM wp, LPARAM lp)> onCustomMessage;
     };
 

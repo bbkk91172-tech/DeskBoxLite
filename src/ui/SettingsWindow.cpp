@@ -960,8 +960,8 @@ SettingsWindow::RowModel SettingsWindow::MakeRow(ItemId id) const {
             r.kind = RowKind::Dropdown;
             r.icon = IconKind::Tray;
             r.title = L"托盘图标样式";
-            r.desc = L"选择任务栏通知区域显示的图标风格";
-            opts({L"跟随系统", L"彩色", L"浅色单色", L"深色单色"});
+            r.desc = L"选择任务栏通知区域图标风格（跟随系统会自动适配深浅任务栏反色）";
+            opts({L"跟随系统", L"应用图标", L"浅色单色", L"深色单色"});
             r.selectedIndex = static_cast<int>(settings_.trayIconStyle);
             break;
 
