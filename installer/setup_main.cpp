@@ -870,18 +870,45 @@ void DrawCheckboxRow(const D2D1_RECT_F& r, const std::wstring& label, bool check
 }
 
 void DrawAppMark(const D2D1_RECT_F& r) {
-    // Clean Fluent layered icon mark (matches DeskBoxLite brand without GDI raster artifacts)
-    FillRound(r, 12.0f, AccentF(0.18f, 0.10f));
-    StrokeRound(r, 12.0f, AccentF(0.45f, 0.15f), 1.0f);
+    // Frameless three-layer dark obsidian & translucent smoked frosted-glass cards (matches app.ico)
+    const float w = r.right - r.left;
+    const float h = r.bottom - r.top;
+    const float cw = w * 0.56f;
+    const float ch = h * 0.52f;
+    const float skew = h * 0.16f;
 
-    const float pad = 10.0f;
-    const D2D1_RECT_F b1 = D2D1::RectF(r.left + pad, r.top + pad + 8.0f, r.right - pad - 4.0f, r.bottom - pad);
-    const D2D1_RECT_F b2 = D2D1::RectF(r.left + pad + 4.0f, r.top + pad + 4.0f, r.right - pad, r.bottom - pad - 4.0f);
-    const D2D1_RECT_F b3 = D2D1::RectF(r.left + pad + 8.0f, r.top + pad, r.right - pad + 2.0f, r.bottom - pad - 8.0f);
+    struct CardDef {
+        float dx, dy;
+        D2D1_COLOR_F fill;
+        D2D1_COLOR_F stroke;
+    };
+    const CardDef cards[3] = {
+        { 0.04f, 0.04f, D2D1::ColorF(0x181B21, 1.00f), D2D1::ColorF(0x525864, 0.70f) },
+        { 0.21f, 0.16f, D2D1::ColorF(0x282C34, 1.00f), D2D1::ColorF(0x787F8D, 0.78f) },
+        { 0.38f, 0.28f, D2D1::ColorF(0x88909E, 0.44f), D2D1::ColorF(0xDFE4EE, 0.88f) },
+    };
 
-    FillRound(b1, 5.0f, AccentF(0.55f, -0.15f));
-    FillRound(b2, 5.0f, AccentF(0.80f, 0.05f));
-    FillRound(b3, 5.0f, AccentF(1.0f, 0.25f));
+    for (const auto& c : cards) {
+        const float lx = r.left + w * c.dx;
+        const float ty = r.top + h * c.dy;
+        ID2D1PathGeometry* geom = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(g.d2dFactory->CreatePathGeometry(&geom)) && geom &&
+            SUCCEEDED(geom->Open(&sink)) && sink) {
+            sink->BeginFigure(D2D1::Point2F(lx, ty + skew), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(lx + cw, ty));
+            sink->AddLine(D2D1::Point2F(lx + cw, ty + ch));
+            sink->AddLine(D2D1::Point2F(lx, ty + ch + skew));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            g.brush->SetColor(c.fill);
+            g.rt->FillGeometry(geom, g.brush);
+            g.brush->SetColor(c.stroke);
+            g.rt->DrawGeometry(geom, g.brush, 1.15f);
+        }
+        SafeRelease(sink);
+        SafeRelease(geom);
+    }
 }
 
 void Render(HDC targetHdc) {

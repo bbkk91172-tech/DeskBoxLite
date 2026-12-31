@@ -131,28 +131,56 @@ void FillContentPane(ID2D1RenderTarget* rt,
 
 void DrawBrandMark(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const D2D1_RECT_F& r) {
     if (!rt || !brush) return;
+    ID2D1Factory* factory = nullptr;
+    rt->GetFactory(&factory);
+    if (!factory) return;
+
     const float w = r.right - r.left;
     const float h = r.bottom - r.top;
     const float x = r.left;
     const float y = r.top;
 
-    struct PlateDef { float dy; uint8_t cr, cg, cb; };
-    const PlateDef plates[3] = {
-        {0.34f, 0x00, 0x78, 0xD4},
-        {0.18f, 0x0F, 0xAF, 0xFF},
-        {0.02f, 0x5A, 0xD6, 0xFF}
+    // Three floating oblique dark obsidian & frosted smoked-glass cards (matches app.ico)
+    struct CardDef {
+        float dx, dy;
+        float r, g, b, a;
+        float sr, sg, sb, sa;
     };
-    for (const auto& pd : plates) {
-        const float topY = y + h * pd.dy;
+    const CardDef cards[3] = {
+        {0.02f, 0.02f, 0.11f, 0.12f, 0.14f, 1.00f, 0.34f, 0.37f, 0.42f, 0.65f}, // Back: matte obsidian
+        {0.18f, 0.14f, 0.19f, 0.21f, 0.25f, 1.00f, 0.50f, 0.54f, 0.60f, 0.72f}, // Middle: dark charcoal
+        {0.34f, 0.26f, 0.56f, 0.59f, 0.64f, 0.52f, 0.86f, 0.89f, 0.94f, 0.88f}, // Front: smoked frosted glass
+    };
+    const float cw = w * 0.62f;
+    const float ch = h * 0.56f;
+    const float skew = h * 0.16f;
+
+    for (const auto& c : cards) {
+        const float lx = x + w * c.dx;
+        const float ty = y + h * c.dy;
         const D2D1_POINT_2F pts[4] = {
-            D2D1::Point2F(x + w * 0.06f, topY + h * 0.20f),
-            D2D1::Point2F(x + w * 0.50f, topY + h * 0.02f),
-            D2D1::Point2F(x + w * 0.94f, topY + h * 0.20f),
-            D2D1::Point2F(x + w * 0.50f, topY + h * 0.38f)
+            D2D1::Point2F(lx,      ty + skew),
+            D2D1::Point2F(lx + cw, ty),
+            D2D1::Point2F(lx + cw, ty + ch),
+            D2D1::Point2F(lx,      ty + ch + skew)
         };
-        brush->SetColor(RgbColor(pd.cr, pd.cg, pd.cb));
-        FillPoly(rt, brush, pts, 4);
+        ID2D1PathGeometry* geom = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(factory->CreatePathGeometry(&geom)) && geom &&
+            SUCCEEDED(geom->Open(&sink)) && sink) {
+            sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(pts + 1, 3);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            brush->SetColor(D2D1::ColorF(c.r, c.g, c.b, c.a));
+            rt->FillGeometry(geom, brush);
+            brush->SetColor(D2D1::ColorF(c.sr, c.sg, c.sb, c.sa));
+            rt->DrawGeometry(geom, brush, 0.9f);
+        }
+        SafeRelease(sink);
+        SafeRelease(geom);
     }
+    SafeRelease(factory);
 }
 
 void DrawCrescentMoon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, float cx, float cy, float radius, float strokeW) {
