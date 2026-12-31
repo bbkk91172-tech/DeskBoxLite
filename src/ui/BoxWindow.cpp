@@ -458,6 +458,7 @@ bool BoxWindow::Create(HINSTANCE hInstance, const AppSettings& settings, bool in
 void BoxWindow::Destroy() {
     StopTooltipTimer(true);
     DestroyInlineEdit();
+    CleanupShellMenuProcess(true);
     watcher_.Stop();
     ReleaseGraphicsOnHide();
 
@@ -469,6 +470,7 @@ void BoxWindow::Destroy() {
         KillTimer(hwnd_, kTimerIconBatch);
         KillTimer(hwnd_, kTimerToastHide);
         KillTimer(hwnd_, kTimerReorderAutoScroll);
+        KillTimer(hwnd_, kTimerShellMenuWatch);
         HWND h = hwnd_;
         hwnd_ = nullptr;
         DestroyWindow(h);
@@ -2111,6 +2113,11 @@ void BoxWindow::OnTimer(UINT_PTR timerId) {
         return;
     }
 
+    if (timerId == kTimerShellMenuWatch) {
+        PollShellMenuProcess();
+        return;
+    }
+
     if (timerId == kTimerReorderAutoScroll) {
         if (!reorderDragActive_ || reorderScrollVelocity_ == 0) {
             StopReorderAutoScroll();
@@ -3008,19 +3015,8 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
     if (sel.empty() || paths.empty()) return;
 
     auto showFullShellMenu = [&]() {
-        bool likelyLaunched = false;
-        {
-            ScopedBlurBlock guard(this);
-            SetForegroundWindow(hwnd_);
-            shellMenu_.ShowForPaths(hwnd_, paths, screenPt, &likelyLaunched);
-            PostMessageW(hwnd_, WM_NULL, 0, 0);
-        }
-        RefreshDirectory();
-        if (likelyLaunched && callbacks_.onItemLaunched) {
-            callbacks_.onItemLaunched(this);
-        } else {
-            CheckDeferredDeactivation();
-        }
+        const bool extended = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        LaunchShellContextMenuProcess(paths, screenPt, extended);
     };
 
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
@@ -3140,6 +3136,146 @@ void BoxWindow::ShowItemContextMenu(POINT screenPt) {
         default:
             CheckDeferredDeactivation();
             break;
+    }
+}
+
+void BoxWindow::CleanupShellMenuProcess(bool terminateIfRunning) {
+    if (hwnd_ && IsWindow(hwnd_)) {
+        KillTimer(hwnd_, kTimerShellMenuWatch);
+    }
+    if (shellMenuChildProc_) {
+        if (terminateIfRunning && WaitForSingleObject(shellMenuChildProc_, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(shellMenuChildProc_, 9);
+            WaitForSingleObject(shellMenuChildProc_, 300);
+        }
+        CloseHandle(shellMenuChildProc_);
+        shellMenuChildProc_ = nullptr;
+    }
+    if (shellMenuReadyEvent_) {
+        CloseHandle(shellMenuReadyEvent_);
+        shellMenuReadyEvent_ = nullptr;
+    }
+    shellMenuShown_ = false;
+    shellMenuRunning_ = false;
+    shellMenuStartMs_ = 0;
+}
+
+void BoxWindow::LaunchShellContextMenuProcess(
+    const std::vector<std::wstring>& paths,
+    POINT screenPt,
+    bool extended) {
+    if (paths.empty()) return;
+
+    CleanupShellMenuProcess(true);
+
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(sizeof(exePath) / sizeof(exePath[0])));
+    if (len == 0) {
+        ShowToast(L"无法启动系统右键菜单");
+        CheckDeferredDeactivation();
+        return;
+    }
+
+    const std::wstring eventName =
+        L"Local\\DeskBoxLite_ShellMenuReady_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64());
+    HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+
+    const bool isDark = ResolveIsDark(settings_.themeMode);
+    std::wstring cmdLine = dbl::fs::QuoteShellMenuArg(exePath);
+    cmdLine += L" --shell-menu";
+    cmdLine += L" --x " + std::to_wstring(screenPt.x);
+    cmdLine += L" --y " + std::to_wstring(screenPt.y);
+    if (readyEvent) {
+        cmdLine += L" --event " + dbl::fs::QuoteShellMenuArg(eventName);
+    }
+    cmdLine += isDark ? L" --dark" : L" --light";
+    if (extended) {
+        cmdLine += L" --extended";
+    }
+    cmdLine += L" --";
+    for (const auto& p : paths) {
+        cmdLine += L" " + dbl::fs::QuoteShellMenuArg(p);
+    }
+
+    std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        exePath,
+        mutableCmd.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    if (!ok) {
+        if (readyEvent) CloseHandle(readyEvent);
+        ShowToast(L"无法启动系统右键菜单");
+        CheckDeferredDeactivation();
+        return;
+    }
+
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+
+    shellMenuChildProc_ = pi.hProcess;
+    shellMenuReadyEvent_ = readyEvent;
+    shellMenuStartMs_ = GetTickCount64();
+    shellMenuShown_ = false;
+    shellMenuRunning_ = true;
+
+    if (hwnd_ && IsWindow(hwnd_)) {
+        SetTimer(hwnd_, kTimerShellMenuWatch, 50, nullptr);
+    }
+}
+
+void BoxWindow::PollShellMenuProcess() {
+    if (!shellMenuChildProc_) {
+        CleanupShellMenuProcess(false);
+        return;
+    }
+
+    if (!shellMenuShown_ && shellMenuReadyEvent_ &&
+        WaitForSingleObject(shellMenuReadyEvent_, 0) == WAIT_OBJECT_0) {
+        shellMenuShown_ = true;
+    }
+
+    const DWORD waitRes = WaitForSingleObject(shellMenuChildProc_, 0);
+    if (waitRes == WAIT_OBJECT_0) {
+        DWORD exitCode = 0;
+        GetExitCodeProcess(shellMenuChildProc_, &exitCode);
+        CleanupShellMenuProcess(false);
+        RefreshDirectory();
+        if (exitCode == 1) {
+            if (callbacks_.onItemLaunched) {
+                callbacks_.onItemLaunched(this);
+            }
+        } else if (exitCode == 3) {
+            ShowToast(L"无法打开系统右键菜单");
+            CheckDeferredDeactivation();
+        } else if (exitCode != 0 && exitCode != 2) {
+            ShowToast(L"第三方右键菜单扩展异常退出");
+            CheckDeferredDeactivation();
+        } else {
+            CheckDeferredDeactivation();
+        }
+        return;
+    }
+
+    // Only enforce timeout while the menu has NOT yet become visible (prevents killing
+    // a healthy menu while the user is reading it).
+    if (!shellMenuShown_ && (GetTickCount64() - shellMenuStartMs_) > 10000) {
+        CleanupShellMenuProcess(true);
+        ShowToast(L"系统右键菜单加载超时（第三方扩展无响应）");
+        CheckDeferredDeactivation();
     }
 }
 
@@ -3952,6 +4088,8 @@ LRESULT BoxWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kTimerIconBatch);
             KillTimer(hwnd, kTimerToastHide);
             KillTimer(hwnd, kTimerReorderAutoScroll);
+            KillTimer(hwnd, kTimerShellMenuWatch);
+            CleanupShellMenuProcess(true);
             iconBatchPending_ = false;
             reorderScrollVelocity_ = 0;
             toastText_.clear();

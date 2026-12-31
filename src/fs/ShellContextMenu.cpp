@@ -4,9 +4,11 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 
+#include <cstdlib>
 #include <cwctype>
 
 #include "fs/FileOperations.h"
+#include "win/Backdrop.h"
 
 namespace dbl::fs {
 namespace {
@@ -95,6 +97,16 @@ bool ShellContextMenu::ShowForPaths(
     const std::vector<std::wstring>& paths,
     POINT screenPt,
     bool* outLikelyLaunchedExternal) {
+    return ShowForPaths(owner, paths, screenPt, outLikelyLaunchedExternal, false, nullptr);
+}
+
+bool ShellContextMenu::ShowForPaths(
+    HWND owner,
+    const std::vector<std::wstring>& paths,
+    POINT screenPt,
+    bool* outLikelyLaunchedExternal,
+    bool forceExtendedVerbs,
+    HANDLE readyEvent) {
     if (outLikelyLaunchedExternal) {
         *outLikelyLaunchedExternal = false;
     }
@@ -179,7 +191,7 @@ bool ShellContextMenu::ShowForPaths(
     }
 
     UINT flags = CMF_NORMAL | CMF_EXPLORE;
-    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+    if (forceExtendedVerbs || (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         flags |= CMF_EXTENDEDVERBS;
     }
 
@@ -190,6 +202,11 @@ bool ShellContextMenu::ShowForPaths(
         return false;
     }
 
+    if (readyEvent) {
+        SetEvent(readyEvent);
+    }
+    SetForegroundWindow(owner);
+
     active_ = true;
     UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
         hMenu,
@@ -199,6 +216,7 @@ bool ShellContextMenu::ShowForPaths(
         owner,
         nullptr));
     active_ = false;
+    PostMessageW(owner, WM_NULL, 0, 0);
 
     bool invoked = false;
     if (cmd >= kCmdFirst && cmd <= kCmdLast) {
@@ -275,6 +293,157 @@ bool ShellContextMenu::HandleWindowMessage(
     }
 
     return false;
+}
+
+namespace {
+
+constexpr wchar_t kHelperClassName[] = L"DeskBoxLite_ShellMenuHelperWnd";
+ShellContextMenu* g_helperMenu = nullptr;
+
+LRESULT CALLBACK HelperWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_helperMenu && g_helperMenu->IsActive() &&
+        (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR)) {
+        LRESULT res = 0;
+        if (g_helperMenu->HandleWindowMessage(hwnd, msg, wp, lp, &res)) {
+            return res;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::wstring QuoteShellMenuArg(const std::wstring& arg) {
+    if (arg.empty()) {
+        return L"\"\"";
+    }
+    bool needQuotes = false;
+    for (wchar_t ch : arg) {
+        if (ch == L' ' || ch == L'\t' || ch == L'\"') {
+            needQuotes = true;
+            break;
+        }
+    }
+    if (!needQuotes) {
+        return arg;
+    }
+    std::wstring out;
+    out.push_back(L'\"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'\"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'\"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+            out.push_back(ch);
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'\"');
+    return out;
+}
+
+int RunShellContextMenuHelperProcess(HINSTANCE hInstance, int argc, LPWSTR* argv) {
+    // Suppress Windows crash dialogs inside this disposable helper if a 3rd-party shell extension faults.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+
+    POINT screenPt{0, 0};
+    std::wstring eventName;
+    bool isDark = true;
+    bool extended = false;
+    bool afterSep = false;
+    std::vector<std::wstring> paths;
+
+    for (int i = 1; i < argc; ++i) {
+        std::wstring arg = argv[i];
+        if (afterSep) {
+            paths.push_back(std::move(arg));
+            continue;
+        }
+        if (arg == L"--") {
+            afterSep = true;
+        } else if (_wcsicmp(arg.c_str(), L"--x") == 0 && i + 1 < argc) {
+            screenPt.x = _wtoi(argv[++i]);
+        } else if (_wcsicmp(arg.c_str(), L"--y") == 0 && i + 1 < argc) {
+            screenPt.y = _wtoi(argv[++i]);
+        } else if (_wcsicmp(arg.c_str(), L"--event") == 0 && i + 1 < argc) {
+            eventName = argv[++i];
+        } else if (_wcsicmp(arg.c_str(), L"--dark") == 0) {
+            isDark = true;
+        } else if (_wcsicmp(arg.c_str(), L"--light") == 0) {
+            isDark = false;
+        } else if (_wcsicmp(arg.c_str(), L"--extended") == 0) {
+            extended = true;
+        }
+    }
+
+    if (paths.empty()) {
+        return 3;
+    }
+
+    HRESULT oleHr = OleInitialize(nullptr);
+    if (FAILED(oleHr)) {
+        return 3;
+    }
+
+    dbl::win::ApplyAppMenuTheme(isDark ? ThemeMode::Dark : ThemeMode::Light);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &HelperWndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kHelperClassName;
+    RegisterClassExW(&wc);
+
+    HWND helper = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        kHelperClassName,
+        L"",
+        WS_POPUP,
+        screenPt.x,
+        screenPt.y,
+        1,
+        1,
+        nullptr,
+        nullptr,
+        hInstance,
+        nullptr);
+    if (!helper) {
+        OleUninitialize();
+        return 3;
+    }
+
+    dbl::win::ApplyWindowTheme(helper, isDark);
+    ShowWindow(helper, SW_SHOWNA);
+    SetForegroundWindow(helper);
+
+    HANDLE readyEvent = nullptr;
+    if (!eventName.empty()) {
+        readyEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName.c_str());
+    }
+
+    ShellContextMenu menu;
+    g_helperMenu = &menu;
+    bool likelyLaunched = false;
+    bool invoked = menu.ShowForPaths(helper, paths, screenPt, &likelyLaunched, extended, readyEvent);
+    g_helperMenu = nullptr;
+
+    if (readyEvent) {
+        CloseHandle(readyEvent);
+    }
+    DestroyWindow(helper);
+    UnregisterClassW(kHelperClassName, hInstance);
+    OleUninitialize();
+
+    if (!invoked) {
+        return 0;
+    }
+    return likelyLaunched ? 1 : 2;
 }
 
 } // namespace dbl::fs

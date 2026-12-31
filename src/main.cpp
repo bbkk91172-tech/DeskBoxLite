@@ -11,6 +11,7 @@
 
 #include "app/AppController.h"
 #include "core/Types.h"
+#include "fs/ShellContextMenu.h"
 
 namespace {
 
@@ -40,6 +41,27 @@ dbl::app::AppController::LaunchOptions ParseCommandLine() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
+    // Fast path for isolated out-of-process Explorer context menu helper (`--shell-menu`).
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            bool isShellMenuHelper = false;
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--shell-menu") == 0) {
+                    isShellMenuHelper = true;
+                    break;
+                }
+            }
+            if (isShellMenuHelper) {
+                int rc = dbl::fs::RunShellContextMenuHelperProcess(hInstance, argc, argv);
+                LocalFree(argv);
+                return rc;
+            }
+            LocalFree(argv);
+        }
+    }
+
     auto opts = ParseCommandLine();
 
     // Single-instance mutex (scoped to Local\DeskBoxLite_SingleInstance_Mutex)

@@ -98,7 +98,7 @@ public:
     void OnBoxesHidden(PerformanceMode mode);
 
     void SetBlurBlocked(bool blocked) { externalBlurBlock_ = blocked; }
-    bool IsBlockingBlur() const { return blurBlockDepth_ > 0 || externalBlurBlock_; }
+    bool IsBlockingBlur() const { return blurBlockDepth_ > 0 || externalBlurBlock_ || shellMenuRunning_; }
 
     void Invalidate();
 
@@ -236,6 +236,9 @@ private:
     void ShowMoreMenu(POINT screenPt);
     void ShowEmptyContextMenu(POINT screenPt);
     void ShowItemContextMenu(POINT screenPt);
+    void LaunchShellContextMenuProcess(const std::vector<std::wstring>& paths, POINT screenPt, bool extended);
+    void PollShellMenuProcess();
+    void CleanupShellMenuProcess(bool terminateIfRunning);
     void BuildCommonBoxMenuItems(HMENU menu);
     void HandleCommonBoxMenuCommand(UINT cmdId);
 
@@ -269,6 +272,7 @@ private:
     static constexpr UINT_PTR kTimerIconBatch = 3004;
     static constexpr UINT_PTR kTimerToastHide = 3005;
     static constexpr UINT_PTR kTimerReorderAutoScroll = 3006;
+    static constexpr UINT_PTR kTimerShellMenuWatch = 3007;
 
     void ShowToast(const std::wstring& message, UINT durationMs = 2200);
     void DrawToastPill(const LayoutMetrics& lm, bool isDark);
@@ -356,6 +360,11 @@ private:
     // File system integration
     dbl::fs::FolderWatcher watcher_;
     dbl::fs::ShellContextMenu shellMenu_;
+    HANDLE shellMenuChildProc_ = nullptr;
+    HANDLE shellMenuReadyEvent_ = nullptr;
+    uint64_t shellMenuStartMs_ = 0;
+    bool shellMenuShown_ = false;
+    bool shellMenuRunning_ = false;
     dbl::fs::BoxDropTarget* dropTarget_ = nullptr;
 };
 

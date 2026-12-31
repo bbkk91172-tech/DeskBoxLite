@@ -27,6 +27,13 @@ public:
         const std::vector<std::wstring>& paths,
         POINT screenPt,
         bool* outLikelyLaunchedExternal);
+    bool ShowForPaths(
+        HWND owner,
+        const std::vector<std::wstring>& paths,
+        POINT screenPt,
+        bool* outLikelyLaunchedExternal,
+        bool forceExtendedVerbs,
+        HANDLE readyEvent);
 
     // Forward WM_INITMENUPOPUP, WM_DRAWITEM, WM_MEASUREITEM, WM_MENUCHAR from owner WndProc.
     bool HandleWindowMessage(
@@ -45,5 +52,12 @@ private:
     IContextMenu3* cm3_ = nullptr;
     bool active_ = false;
 };
+
+// Isolated out-of-process Explorer context menu host (`--shell-menu`).
+// Exit codes: 0 = cancelled, 1 = invoked (likely external launch), 2 = invoked (non-launch), 3 = failed.
+int RunShellContextMenuHelperProcess(HINSTANCE hInstance, int argc, LPWSTR* argv);
+
+// Properly quotes a command-line argument for Windows CommandLineToArgvW parsing.
+std::wstring QuoteShellMenuArg(const std::wstring& arg);
 
 } // namespace dbl::fs
